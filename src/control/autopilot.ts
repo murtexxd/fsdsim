@@ -1,0 +1,541 @@
+import { clamp, wrapAngle, type Vec2 } from '../core/math.ts';
+import { toLocal } from '../core/obb.ts';
+import { DECISION_STEPS, DT, type Simulation } from '../core/simulation.ts';
+import { understeer, type Action } from '../core/vehicle.ts';
+import type { RoadUser, Surroundings } from '../traffic/types.ts';
+import { HIGHWAY } from '../world/highway.ts';
+import { DIR_X, DIR_Y, ROAD } from '../world/roadNetwork.ts';
+import { TURN, type Junction } from '../world/route.ts';
+import { cutInLimit, moveAt, onRoad, planWeave, readFlow, WEAVE_BRAKE, WEAVE_DEFAULTS, type Arc, type FlowCar, type Weave, type WeaveSettings } from './weaver.ts';
+import { throttleFor, type Controller } from './controller.ts';
+import { CALM, manners, weaveManners, WEAVING, type DrivingStyle, type Manners } from './style.ts';
+
+/** Решение автопилота до перевода в педали; это же правильный ответ для обучения нейросети. */
+export interface Plan {
+  steer: number;
+  targetSpeed: number;
+  /** Что заставило притормозить. */
+  light: boolean;
+  car: boolean;
+  pedestrian: boolean;
+  /** На какой полосе шоссе сейчас лучше быть: 1 левая, 0 правая, -1 не на шоссе или решает маршрут. */
+  lane: number;
+}
+
+/** За сколько метров до съезда занимать правую полосу. */
+export function exitPrepare(aggression: number): number {
+  return 260 - 90 * aggression;
+}
+
+/** С какой задержкой машина слушается руля, с. */
+const STEER_LAG = 0.25;
+/** За сколько метров до съезда заканчивать шашки. */
+const WEAVE_EXIT = 110;
+/** С какой скоростью проскакивает на красный, м/с. */
+const RED_ROLL = 7;
+const SAMPLE_STEP = 1.5;
+const MAX_SAMPLES = 24;
+const SIDE_MARGIN = 0.35;
+/** За сколько метров до начала перекрёстка остановиться: бампер встаёт за 1,5 м до стоп-линии. */
+const STOP_MARGIN = 2.2;
+/** На шоссе путь проверяется дальше, для этого точки ставятся реже. */
+const HIGHWAY_STEP = 4;
+
+/**
+ * Автопилот по правилам. Знает точный маршрут и всё, что вокруг: рулит на точку
+ * впереди (pure pursuit), соблюдает светофоры, держит дистанцию, пропускает пешеходов.
+ * Ведёт машины трафика и служит учителем для нейросети.
+ */
+export class Autopilot implements Controller {
+  readonly everySteps = DECISION_STEPS;
+  manners: Manners;
+  style: DrivingStyle;
+  /** Манеры выбранного стиля: на время шашек их заменяют другие. */
+  private ownManners: Manners;
+  /** Полоса, которую задаёт другой водитель (нейросеть, которую учим): true левая. null: выбираем сами. */
+  command: boolean | null = null;
+  readonly plan: Plan = { steer: 0, targetSpeed: 0, light: false, car: false, pedestrian: false, lane: -1 };
+  /** Режим шашек: на шоссе ныряет в просветы потока. Действует, только когда вокруг есть машины. */
+  weaving = false;
+  private weaveSettings = WEAVE_DEFAULTS;
+  private weaveManners = weaveManners(WEAVE_DEFAULTS);
+  /** Шашка, которую он сейчас задумал. */
+  weave: Weave | null = null;
+  /** Смещение от своей полосы, + вправо. Нарушители выезжают так на встречку. */
+  bias = 0;
+  ignoreLights = false;
+  private readonly target: Vec2 = { x: 0, y: 0 };
+  private readonly local = { along: 0, side: 0 };
+  private readonly path = new Float64Array(MAX_SAMPLES * 2);
+  private sampleStep = SAMPLE_STEP;
+  private left = false;
+  private anchorX = Infinity;
+  private anchorY = Infinity;
+  private sinceChange = 10;
+  /** Сколько метров нашей полосы в метре разделителя: на дуге не один. */
+  private scale = 1;
+  /** Не быстрее этого, потому что нас подрезают, м/с. */
+  private cutIn = Infinity;
+  /** Ближайшая дуга на маршруте. */
+  private arc: Arc | null = null;
+  /** Наше движение относительно полосы. */
+  private flow: FlowCar = { x: 0, y: 0, speed: 0, drift: 0 };
+  /** Машины, которые уже учёл планировщик шашек. */
+  private seen = new Set<number | undefined>();
+  /** Кривизна дороги рядом. */
+  private bend = 0;
+  private stuckTime = 0;
+  private reverseTime = 0;
+  private detourTime = 0;
+  private reverseSteer = 0;
+  private attempts = 0;
+
+  constructor(style: DrivingStyle = CALM, manner: Partial<Manners> = {}) {
+    this.style = style;
+    this.ownManners = this.manners = { ...manners(style), ...manner };
+  }
+
+  setWeave(settings: WeaveSettings): void {
+    this.weaveSettings = settings;
+    this.weaveManners = weaveManners(settings);
+  }
+
+  setStyle(style: DrivingStyle): void {
+    this.style = style;
+    this.ownManners = this.manners = manners(style);
+  }
+
+  /** Едет ли сейчас по левой полосе шоссе. */
+  get onLeft(): boolean {
+    return this.command ?? this.left;
+  }
+
+  /** Задуманная шашка точками на дороге. */
+  weavePath(self: RoadUser): Vec2[] {
+    const { highway } = self.route.roads;
+    return this.weave && highway ? this.weave.path.map((p) => onRoad(highway, self, this.scale, p)) : [];
+  }
+
+  reset(): void {
+    this.weave = null;
+    this.stuckTime = 0;
+    this.reverseTime = 0;
+    this.detourTime = 0;
+    this.attempts = 0;
+    this.bias = 0;
+    this.left = false;
+    this.anchorX = this.anchorY = Infinity;
+    this.sinceChange = 10;
+    this.command = null;
+    this.ignoreLights = false;
+  }
+
+  act(sim: Simulation): Action {
+    return this.drive(sim, sim.traffic);
+  }
+
+  drive(self: RoadUser, around: Surroundings): Action {
+    const v = self.vehicle;
+    const { plan } = this;
+    const weaving = this.weaving && self.route.onHighway;
+    this.manners = weaving ? this.weaveManners : this.ownManners;
+    this.cutIn = this.weaving ? this.watchSides(self, around) : Infinity;
+    if (!weaving || !this.weaveThrough(self, around)) {
+      this.weave = null;
+      this.chooseLane(self, around);
+    }
+    plan.steer = this.weave ? this.steerSmoothly(self) : this.steerToRoute(self);
+    plan.targetSpeed = this.planSpeed(self, around);
+
+    // Упёрся в препятствие: сдаёт назад. Каждая новая попытка дольше и с другим рулём,
+    // иначе в узком месте машина бесконечно повторяла бы один и тот же манёвр.
+    const dt = DT * this.everySteps;
+    if (self.route.distance < 2 && v.speed > 2) this.attempts = 0;
+    const wantsToGo = plan.targetSpeed > 1;
+    // Скорость у стены дрожит от ударов, поэтому важно, сдвинулась ли машина.
+    if (!wantsToGo || Math.hypot(v.x - this.anchorX, v.y - this.anchorY) > 1) {
+      this.anchorX = v.x;
+      this.anchorY = v.y;
+      this.stuckTime = 0;
+    } else this.stuckTime += dt;
+    if (this.stuckTime > 1.5) {
+      this.stuckTime = 0;
+      // Застрял и задним ходом: сразу пробует вперёд.
+      this.reverseTime = this.reverseTime > 0 ? 0 : 2.5 + (this.attempts % 5);
+      this.reverseSteer = -Math.sign(plan.steer) * (this.attempts % 2);
+      this.attempts++;
+    }
+    if (this.reverseTime > 0) {
+      this.reverseTime -= dt;
+      if (this.reverseTime <= 0 && this.attempts > 1) this.detourTime = 1.5 + (this.attempts % 4);
+      return { steer: this.reverseSteer, throttle: -1 };
+    }
+    if (this.detourTime > 0) {
+      // Прямо к дороге не пускает стена: объезжает её стороной.
+      this.detourTime -= dt;
+      return { steer: -this.reverseSteer, throttle: throttleFor(4, v.speed) };
+    }
+    // Чем сильнее поворачивает, тем осторожнее газ: сцепление у колёс одно на всё.
+    const cornering = Math.abs(v.speed * v.yawRate) / 9;
+    const grip = 1 - 0.8 * Math.min(cornering, 1);
+    const throttle = Math.min(throttleFor(plan.targetSpeed, v.speed), grip);
+    // Плавно тормозит с запасом, а когда машина впереди уже близко, берёт всё, что осталось у колёс.
+    const brake = plan.car || this.weave?.safe === false ? Math.max(Math.sqrt(1 - Math.min(cornering, 0.92) ** 2), grip) : grip;
+    return { steer: plan.steer, throttle: this.weave && !plan.pedestrian ? Math.max(throttle, -brake) : throttle };
+  }
+
+  private steerToRoute({ vehicle: v, route }: RoadUser): number {
+    const lookahead = 3.5 + Math.abs(v.speed) * (route.onHighway ? 0.55 : 0.35);
+    this.pathPoint(route, lookahead, v.speed);
+    const p = this.target;
+    const dx = p.x - v.x;
+    const dy = p.y - v.y;
+    const right = dy * Math.cos(v.heading) - dx * Math.sin(v.heading);
+    const curvature = (2 * right) / Math.max(dx * dx + dy * dy, 1);
+    return clamp((Math.atan(curvature * v.params.wheelbase) * understeer(v.speed)) / v.params.maxSteer, -1, 1);
+  }
+
+  /** Точка маршрута впереди. Нужное смещение из полосы набирается плавно, поэтому рулит он одинаково, откуда бы ни начал. */
+  private pathPoint(route: RoadUser['route'], ahead: number, speed: number): void {
+    const p = route.pointAt(route.s + ahead, this.target);
+    const reach = (this.sideRate(speed) * ahead) / Math.max(speed, 0.1);
+    const off = speed < 6 ? this.bias : route.lateral + clamp(this.bias - route.lateral, -reach, reach);
+    if (off === 0) return;
+    p.x -= Math.sin(route.pointHeading) * off;
+    p.y += Math.cos(route.pointHeading) * off;
+  }
+
+  /** На шоссе обгоняет, а агрессивный водитель ещё и шашкует: едет по той полосе, которая сейчас быстрее. */
+  private chooseLane(self: RoadUser, around: Surroundings): void {
+    const { route, vehicle: me } = self;
+    const { highway } = route.roads;
+    this.plan.lane = -1;
+    if (!highway || !route.onHighway) {
+      this.left = false;
+      if (self.id === 0) this.bias = 0; // в городе смещением машин трафика управляет NpcCar
+      return;
+    }
+    this.sinceChange += DT * this.everySteps;
+    const mine = highway.locate(me.x, me.y);
+    const inner = mine.d < 0;
+    const { aggression } = this.style;
+    const wanted = this.manners.highwaySpeed;
+    const weaving = aggression >= WEAVING;
+    // Индекс 0 это правая полоса, 1 левая.
+    const free = [true, true];
+    const flow = [wanted, wanted];
+    const nearest = [Infinity, Infinity];
+    for (const other of around.users) {
+      if (other.id === self.id) continue;
+      const v = other.vehicle;
+      if (Math.abs(v.x - me.x) > 130 || Math.abs(v.y - me.y) > 130) continue;
+      const at = highway.locate(v.x, v.y);
+      if (Math.abs(at.d) > HIGHWAY.halfWidth || at.d < 0 !== inner) continue;
+      const gap = highway.ahead(mine.s, at.s) * (inner ? 1 : -1);
+      const lane = Math.abs(at.d) > (HIGHWAY.leftLane + HIGHWAY.rightLane) / 2 ? 0 : 1;
+      // Сколько места съест разница скоростей за время перестроения.
+      const reach = 9 - 2 * aggression + Math.max(gap > 0 ? me.speed - v.speed : v.speed - me.speed, 0) * (3 - 1.6 * aggression);
+      if (Math.abs(gap) < reach) free[lane] = false;
+      if (gap <= 0) continue;
+      nearest[lane] = Math.min(nearest[lane], v.speed < wanted - 3 ? gap : Infinity);
+      // Чем дальше машина, тем меньше она мешает.
+      flow[lane] = Math.min(flow[lane], v.speed + Math.max(gap - 14, 0) / 7);
+    }
+    const current = this.command ?? this.left;
+    const now = +current;
+    const next = 1 - now;
+    let left = current;
+    if (weaving) {
+      if (free[next] && flow[next] > flow[now] + 2.2 - 1.2 * aggression) left = !current;
+      // Обе полосы свободны: спокойнее ехать справа.
+      else if (current && free[0] && flow[0] >= wanted) left = false;
+    } else if (!current) left = nearest[0] < 60 && free[1] && flow[1] > flow[0] + 1;
+    else if (free[0] && nearest[0] > 80) left = false;
+
+    // Почти стоя влезать нельзя: сзади догоняет поток.
+    if (me.speed < 7) left = current;
+
+    const exit = this.exitDistance(self);
+    // Рядом со съездом полосу выбирает маршрут, а не обстановка, поэтому учить по этому моменту нельзя.
+    if (exit > exitPrepare(aggression) + 40) this.plan.lane = +left;
+    else left = exit < exitPrepare(aggression) ? current && !free[0] : left && current;
+    if (left !== this.left && (this.sinceChange > 2.5 - 1.5 * aggression || !left)) {
+      this.left = left;
+      this.sinceChange = 0;
+    }
+    this.bias = (this.command ?? this.left) ? -ROAD.laneWidth : 0;
+  }
+
+  /** Продумывает шашку и выбирает по ней полосу. false, если шашковать не среди кого или скоро съезд. */
+  private weaveThrough(self: RoadUser, around: Surroundings): boolean {
+    const { highway } = self.route.roads;
+    const { speed, x, y } = self.vehicle;
+    if (!highway || this.command !== null) return false;
+    this.scale = this.bend > 0.01 ? 1 + highway.locate(x, y).d / HIGHWAY.radius : 1;
+    const { me, others } = readFlow(self, around, highway, this.scale);
+    const room = this.exitDistance(self) - WEAVE_EXIT;
+    if (!others.length || room < 0 || speed < 7) return false;
+    const last = this.weave?.move;
+    const passed = last ? last.passed + DT * this.everySteps : 0;
+    const move = last && passed < last.time ? { ...last, passed } : null;
+    this.flow = me;
+    this.weave = planWeave({ me, others, wanted: this.manners.highwaySpeed, left: this.left, move, room, rate: this.weaveSettings.rate, gap: this.weaveSettings.gap, arc: this.arc });
+    this.seen = new Set(others.map((o) => o.id));
+    this.plan.lane = -1;
+    this.left = this.weave.left;
+    this.bias = this.left ? -ROAD.laneWidth : 0;
+    return true;
+  }
+
+  /** Подрезают и на съезде, где шашек уже нет. */
+  private watchSides(self: RoadUser, around: Surroundings): number {
+    const { highway } = self.route.roads;
+    if (!highway || !highway.contains(self.vehicle.x, self.vehicle.y)) return Infinity;
+    const { me, others } = readFlow(self, around, highway, 1);
+    return cutInLimit(me, others);
+  }
+
+  /** Ведёт по плавной кривой шашки: знает её изгиб заранее, поэтому руль поворачивает, а не дёргает. */
+  private steerSmoothly({ vehicle: v, route }: RoadUser): number {
+    const { move, left } = this.weave!;
+    const { y, drift } = this.flow;
+    const still = { y: left ? -ROAD.laneWidth : 0, drift: 0, push: 0 };
+    // Руль и шины отвечают не сразу, поэтому сравнивает, где машина окажется и где должна быть чуть позже.
+    // Без этого руль раскачивал бы машину.
+    const soon = move ? moveAt(move, move.passed + STEER_LAG) : still;
+    const ahead = v.speed * STEER_LAG;
+    // Маршрут состоит из отрезков, и руль дёргался бы на каждом изломе. Изгиб берётся у самого шоссе.
+    const highway = route.roads.highway!;
+    const { s, d } = highway.locate(v.x, v.y);
+    const way = d < 0 ? 1 : -1;
+    const heading = (dist: number) => highway.pointAt(s + (way * dist) / this.scale, 0).heading;
+    const road = wrapAngle(heading(ahead + 3) - heading(ahead - 3)) / 6;
+    const turning = v.speed * (v.yawRate - v.speed * road);
+    const push = clamp(soon.push + 1.6 * (soon.y - y - drift * STEER_LAG) + 1.9 * (soon.drift - drift - turning * STEER_LAG), -8, 8);
+    const curvature = road + push / Math.max(v.speed * v.speed, 25);
+    return clamp((Math.atan(curvature * v.params.wheelbase) * understeer(v.speed)) / v.params.maxSteer, -1, 1);
+  }
+
+  /** Скорость перестроения, м/с. На дуге плавнее: часть сцепления уже занята поворотом. */
+  private sideRate(speed: number): number {
+    const rate = this.manners.laneRate * (1 - Math.min(speed * speed * Math.abs(this.bend) * 0.1, 0.6));
+    // При торможении зад разгружается, и на резком перестроении его сносит.
+    return this.weave && this.plan.targetSpeed < speed - 0.7 ? Math.min(rate, 2) : rate;
+  }
+
+  /** Метров до съезда с шоссе. */
+  private exitDistance({ route }: RoadUser): number {
+    route.nextJunction();
+    const exit = route.junctions.find((j) => j.turn !== TURN.straight && !route.roads.isHighwayCorner(j.node));
+    return exit ? exit.s - route.s : Infinity;
+  }
+
+  private planSpeed(self: RoadUser, around: Surroundings): number {
+    const { cruiseSpeed, highwaySpeed, brakeAccel } = this.manners;
+    const { plan } = this;
+    const fast = self.route.onHighway;
+    let limit = fast ? highwaySpeed : cruiseSpeed;
+    this.bend = 0;
+    this.arc = null;
+    const lateralAccel = this.manners.lateralAccel + (fast ? 1 : 0);
+    this.sampleStep = fast ? clamp(self.vehicle.speed * 0.16, SAMPLE_STEP, HIGHWAY_STEP) : SAMPLE_STEP;
+    self.route.scanCurvature(this.weave ? 240 : fast ? 160 : 30, (dist, curvature) => {
+      if (curvature < 0.01) return;
+      if (this.arc && dist - this.arc.to < 15) {
+        this.arc.to = dist;
+        this.arc.curvature = Math.max(this.arc.curvature, curvature);
+      }
+      else this.arc ??= { from: dist, to: dist, curvature };
+      if (dist < 25) this.bend = Math.max(this.bend, curvature);
+      // Крутой поворот на съезд проходит как обычно, даже если до этого шашковал.
+      const accel = curvature > 0.05 ? Math.min(lateralAccel, this.ownManners.lateralAccel + 1) : lateralAccel;
+      limit = Math.min(limit, Math.sqrt(accel / curvature + 2 * brakeAccel * Math.max(dist - 2, 0)));
+    });
+
+    if (this.weave) limit = Math.min(limit, Math.max(self.vehicle.speed + this.weave.accel * (this.weave.accel > 0 ? 1.2 : this.weave.safe ? 0.2 : 0.35), 0));
+    limit = Math.min(limit, this.cutIn);
+    const free = limit;
+    const light = Math.min(this.lightLimit(self, around), this.mergeLimit(self, around));
+    this.samplePath(self);
+    const car = this.carLimit(self, around);
+    const pedestrian = this.pedestrianLimit(self, around);
+    plan.light = light < free;
+    plan.car = car < free;
+    plan.pedestrian = pedestrian < free;
+    return Math.min(free, light, car, pedestrian, this.zoneLimit(self, around));
+  }
+
+  /** Останавливается перед кругом, где паркуется наша машина. Кто уже внутри, спокойно выезжает. */
+  private zoneLimit(self: RoadUser, { yieldZone: zone }: Surroundings): number {
+    if (!zone || self.id === 0) return Infinity;
+    const { x, y } = self.vehicle;
+    if (Math.hypot(zone.x - x, zone.y - y) < zone.radius) return Infinity;
+    for (let i = 0; i < MAX_SAMPLES; i++) {
+      if (Math.hypot(zone.x - this.path[i * 2], zone.y - this.path[i * 2 + 1]) < zone.radius) return this.stopSpeed(i * this.sampleStep);
+    }
+    return Infinity;
+  }
+
+  /** Скорость, с которой ещё можно остановиться через dist метров. */
+  private stopSpeed(dist: number): number {
+    return dist < 0.4 ? 0 : Math.sqrt(2 * this.manners.brakeAccel * dist);
+  }
+
+  private lightLimit(self: RoadUser, around: Surroundings): number {
+    const junction = self.route.nextJunction();
+    if (!junction || !around.signals.has(junction.node)) return Infinity;
+    const dist = junction.s - STOP_MARGIN - self.route.s;
+    if (dist > 45) return Infinity;
+    const light = around.signals.light(junction.node, junction.dir, around.time);
+    const v = self.vehicle.speed;
+    if (light === 'red' || (light === 'yellow' && (v * v) / 9 < dist + STOP_MARGIN)) {
+      if (this.ignoreLights) return Infinity;
+      if (this.style.violations < 0.5 || !this.crossingClear(self, junction, around)) return this.stopSpeed(dist);
+      // Поперёк никого: притормаживает и проскакивает.
+      return Math.max(RED_ROLL, this.stopSpeed(dist));
+    }
+    if (junction.turn === TURN.left && this.oncoming(self, junction, around)) return this.stopSpeed(dist);
+    return Infinity;
+  }
+
+  /** Перед въездом на шоссе ждёт просвета в правой полосе. */
+  private mergeLimit(self: RoadUser, around: Surroundings): number {
+    const { roads } = self.route;
+    const junction = self.route.nextJunction();
+    if (!roads.highway || !junction || self.route.onHighway || !roads.onHighway(junction.node)) return Infinity;
+    const dist = junction.s - STOP_MARGIN - self.route.s;
+    if (dist > 40 || dist < -1) return Infinity;
+    const gate = roads.highway.locate(roads.nodeX(junction.node), roads.nodeY(junction.node)).s;
+    for (const { id, vehicle: v } of around.users) {
+      if (id === self.id) continue;
+      const at = roads.highway.locate(v.x, v.y);
+      // Кто уже сдвинулся из левой полосы, тот перестраивается в правую.
+      if (at.d > -(HIGHWAY.leftLane + 0.7) || at.d < -HIGHWAY.halfWidth) continue;
+      const toGate = roads.highway.ahead(at.s, gate);
+      // Кто разгоняется, подъедет раньше.
+      if (toGate > -14 && toGate < 12 + Math.max(v.speed + Math.max(v.accel, 0) * 2, 0) * 4.5) return this.stopSpeed(dist);
+    }
+    return Infinity;
+  }
+
+  /** Можно ли проскочить на красный: поперёк никто не едет, на переходах никого. */
+  private crossingClear(self: RoadUser, { node, dir }: Junction, around: Surroundings): boolean {
+    const { roads } = self.route;
+    const nx = roads.nodeX(node);
+    const ny = roads.nodeY(node);
+    for (const p of around.pedestrians) {
+      if (p.state !== 'walk' && Math.abs(p.x - nx) < 12 && Math.abs(p.y - ny) < 12) return false;
+    }
+    for (const { id, vehicle: v } of around.users) {
+      if (id === self.id) continue;
+      const dx = nx - v.x;
+      const dy = ny - v.y;
+      const dist = Math.hypot(dx, dy);
+      const across = Math.abs(Math.cos(v.heading) * DIR_X[dir] + Math.sin(v.heading) * DIR_Y[dir]) < 0.8;
+      if (dist < 11 && (across || v.speed < 2)) return false;
+      const coming = dx * Math.cos(v.heading) + dy * Math.sin(v.heading) > 0;
+      if (across && coming && dist < 14 + Math.max(v.speed, 5) * 4) return false;
+    }
+    return true;
+  }
+
+  /** Есть ли встречная машина, которой надо уступить при повороте налево. */
+  private oncoming(self: RoadUser, junction: Junction, around: Surroundings): boolean {
+    const { roads } = self.route;
+    const nx = roads.nodeX(junction.node);
+    const ny = roads.nodeY(junction.node);
+    const dx = -DIR_X[junction.dir];
+    const dy = -DIR_Y[junction.dir];
+    // Встречная улица может изгибаться: тогда меряем вдоль неё.
+    const opposite = roads.hasRoad(junction.node, junction.dir) ? roads.laneEnd(junction.node * 4 + junction.dir) : -1;
+    const facing = opposite * 4 + ((junction.dir + 2) % 4);
+    const bent = opposite >= 0 && roads.isCurved(facing);
+    for (const other of around.users) {
+      if (other.id === self.id) continue;
+      const v = other.vehicle;
+      if (Math.cos(v.heading) * dx + Math.sin(v.heading) * dy < (bent ? 0.6 : 0.8)) continue;
+      let toCenter = (nx - v.x) * dx + (ny - v.y) * dy;
+      let side = Math.abs((v.x - nx) * dy - (v.y - ny) * dx);
+      if (bent && toCenter > 0) {
+        const at = roads.locate(facing, v.x, v.y);
+        toCenter = roads.pitch - at.along;
+        side = Math.abs(at.side);
+      }
+      if (toCenter < -6 || toCenter > 32 || side > 4.5) continue;
+      if (other.route.nextJunction()?.turn === TURN.left && toCenter > 9) continue;
+      return true;
+    }
+    return false;
+  }
+
+  /** Раскладывает путь впереди на точки, с которыми сравниваются машины и пешеходы. */
+  private samplePath(self: RoadUser): void {
+    for (let i = 0; i < MAX_SAMPLES; i++) {
+      this.pathPoint(self.route, 2.5 + i * this.sampleStep, self.vehicle.speed);
+      this.path[i * 2] = this.target.x;
+      this.path[i * 2 + 1] = this.target.y;
+    }
+  }
+
+  private carLimit(self: RoadUser, around: Surroundings): number {
+    const me = self.vehicle;
+    const { local, path } = this;
+    // Перед дугой поток тормозит, поэтому дистанция больше.
+    const braking = this.arc && this.arc.from < 80 && this.bend < 0.01;
+    const headway = this.weave ? me.speed * (braking ? 0.12 : 0) : 0;
+    const brake = this.weave ? WEAVE_BRAKE : this.manners.brakeAccel;
+    let limit = Infinity;
+    for (const other of around.users) {
+      if (other.id === self.id || (this.weave?.safe && this.seen.has(other.id))) continue;
+      const v = other.vehicle;
+      const range = 9 + MAX_SAMPLES * this.sampleStep;
+      if (Math.abs(v.x - me.x) > range || Math.abs(v.y - me.y) > range) continue;
+      const angle = Math.abs(wrapAngle(v.heading - me.heading));
+      // Машину, едущую наперерез, учитываем с запасом вперёд. Между собой уступает только одна.
+      // По шоссе едем по главной: уступают нам.
+      const crossing = !self.route.onHighway && angle > 0.6 && angle < 2.5 && (self.id === 0 || (other.id !== 0 && self.id > other.id));
+      const front = v.params.length / 2 + 0.3 + (crossing ? Math.max(v.speed, 0) * 1.2 : 0);
+      const side = (v.params.width + me.params.width) / 2 + SIDE_MARGIN;
+      for (let i = 0; i < MAX_SAMPLES; i++) {
+        toLocal(v, path[i * 2], path[i * 2 + 1], local);
+        if (local.along < -v.params.length / 2 - 0.3 || local.along > front || Math.abs(local.side) > side) continue;
+        const gap = 2.5 + i * this.sampleStep - me.params.length / 2 - this.manners.gap - headway;
+        const along = Math.max(v.speed * Math.cos(angle), 0);
+        limit = Math.min(limit, gap < 0.4 ? Math.max(along - 1 - (this.weave ? 2 * (0.4 - gap) : 0), 0) : Math.sqrt(along * along + 2 * brake * gap));
+        break;
+      }
+    }
+    return limit;
+  }
+
+  private pedestrianLimit(self: RoadUser, around: Surroundings): number {
+    const me = self.vehicle;
+    const { path } = this;
+    const reach = me.params.width / 2 + 0.9;
+    let limit = Infinity;
+    for (const p of around.pedestrians) {
+      if (p.state !== 'cross' || Math.abs(p.x - me.x) > 40 || Math.abs(p.y - me.y) > 40) continue;
+      // Человек прямо у бампера или обходит стоящую машину: ждём.
+      const rx = p.x - me.x;
+      const ry = p.y - me.y;
+      const along = rx * Math.cos(me.heading) + ry * Math.sin(me.heading);
+      const side = Math.abs(ry * Math.cos(me.heading) - rx * Math.sin(me.heading));
+      if (along > -me.params.length / 2 - 0.5 && along < me.params.length / 2 + 1.5 && side < me.params.width / 2 + 0.7) return 0;
+      for (let i = 0; i < MAX_SAMPLES; i++) {
+        const ahead = 2.5 + i * this.sampleStep;
+        // Где пешеход окажется к моменту, когда мы доедем до этой точки.
+        const time = Math.min(ahead / Math.max(me.speed, 3) + 1, 4);
+        const mx = p.vx * time;
+        const my = p.vy * time;
+        const dx = path[i * 2] - p.x;
+        const dy = path[i * 2 + 1] - p.y;
+        const len2 = mx * mx + my * my;
+        const t = len2 > 0 ? clamp((dx * mx + dy * my) / len2, 0, 1) : 0;
+        if (Math.hypot(dx - mx * t, dy - my * t) > reach) continue;
+        limit = Math.min(limit, this.stopSpeed(ahead - me.params.length / 2 - 2));
+        break;
+      }
+    }
+    return limit;
+  }
+}

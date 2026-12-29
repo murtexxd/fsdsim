@@ -1,0 +1,82 @@
+import type { Plan } from '../control/autopilot.ts';
+import { CALM, type DrivingStyle } from '../control/style.ts';
+import type { Action } from '../core/vehicle.ts';
+import type { Simulation } from '../core/simulation.ts';
+import { DatasetWriter } from '../env/dataset.ts';
+import { SENSOR_BYTES, SENSOR_CAMERAS, SENSOR_FRAMES } from '../render3d/cameraRig.ts';
+import { drawTruth, lightAhead } from '../sensors/birdsEye.ts';
+import { LAYER, VIEW } from '../sensors/viewGrid.ts';
+import { NAV_INPUTS } from '../sensors/navigator.ts';
+
+/** Кто был за рулём во время записи. */
+export type Source = 'human' | 'autopilot' | 'model';
+
+const VIEW_FRAME = { name: 'birds_eye', width: VIEW.cols, height: VIEW.rows, channels: 1 };
+
+/**
+ * Файл с примерами. Вход сети: только nav и кадры. Остальные столбцы нужны, чтобы
+ * посчитать правильный ответ и отбросить аварии; сеть их не получает.
+ */
+export function createWriter(source: Source): DatasetWriter {
+  return new DatasetWriter(
+    [
+      { name: 'nav', size: NAV_INPUTS.length },
+      { name: 'action', size: 2 },
+      // Ответ учителя: руль, скорость, причины торможения (светофор, машина, пешеход).
+      { name: 'expert', size: 5 },
+      // Настоящие угол руля и скорость: из них получается ответ для записей человека.
+      { name: 'motion', size: 2 },
+      { name: 'mistakes', size: 1 },
+      { name: 'episode', size: 1 },
+      { name: 'light', size: 1 },
+      { name: 'drives', size: 1 },
+      // Стиль езды и полоса шоссе, по которой сейчас едем: 1 левая. Это вход сети.
+      { name: 'style', size: 3 },
+      // Полоса, которую выбрал бы учитель, или -1.
+      { name: 'lane', size: 1 },
+    ],
+    { source, navNames: NAV_INPUTS, cameras: SENSOR_CAMERAS, layers: Object.keys(LAYER) },
+    // Модель «как я» берёт готовое зрение, поэтому в записи человека правильный вид сверху не нужен.
+    source === 'human' ? SENSOR_FRAMES : [...SENSOR_FRAMES, VIEW_FRAME],
+  );
+}
+
+const nav = new Float32Array(NAV_INPUTS.length);
+
+export function addSample(
+  writer: DatasetWriter,
+  sim: Simulation,
+  frames: Uint8Array,
+  action: Action,
+  plan: Plan | null,
+  episode: number,
+  parking = false,
+  style: DrivingStyle = CALM,
+  left = false,
+): void {
+  const v = sim.vehicle;
+  let images = frames;
+  if (writer.frameSpecs.length > SENSOR_FRAMES.length) {
+    images = new Uint8Array(SENSOR_BYTES + VIEW.rows * VIEW.cols);
+    images.set(frames);
+    drawTruth(sim, images.subarray(SENSOR_BYTES));
+  }
+  writer.add(
+    [
+      sim.navigator.inputs(sim.gps, nav),
+      [action.steer, action.throttle],
+      plan ? [plan.steer, plan.targetSpeed, +plan.light, +plan.car, +plan.pedestrian] : [0, 0, 0, 0, 0],
+      [v.steer / v.params.maxSteer, v.speed],
+      // Проезд на красный сюда не входит: это стиль езды, и модель «как я» должна его перенять.
+      [sim.collisions + sim.pedestriansHit],
+      [episode],
+      // Без маршрута неизвестно, какой светофор наш.
+      [parking ? -1 : lightAhead(sim)],
+      // 0: манёвр парковки, он учит только зрение.
+      [parking ? 0 : 1],
+      [style.aggression, style.violations, +left],
+      [plan && !parking ? plan.lane : -1],
+    ],
+    images,
+  );
+}

@@ -1,0 +1,175 @@
+import { throttleFor } from '../control/controller.ts';
+import { DECISION_STEPS, DT, type Simulation } from '../core/simulation.ts';
+import { DEFAULT_VEHICLE, understeer, type Action, type Pose } from '../core/vehicle.ts';
+import { exitPrepare } from '../control/autopilot.ts';
+import { CALM, type DrivingStyle } from '../control/style.ts';
+import { SENSOR_FRAMES } from '../render3d/cameraRig.ts';
+import type { Profile } from './api.ts';
+import { NAV_INPUTS } from '../sensors/navigator.ts';
+import { KeepDistance, yieldToPeople } from './keepDistance.ts';
+import { readScene, type Blob } from './perception.ts';
+import { loadModel, runModel, type Inputs } from './inference.ts';
+
+const MODEL_FILES: Record<Profile, string> = { rules: 'driver.onnx', mine: 'mine.onnx' };
+
+/** На сколько решений раньше снят второй кадр передней камеры; то же число в training/train.py. */
+const FRAME_GAP = 3;
+/** Расстояние между полосами шоссе, м. */
+const LANE = 4;
+/** Медленнее не перестраиваемся: сзади догоняет поток, м/с. */
+const MIN_CHANGE_SPEED = 7;
+/** Столько секунд подряд место рядом должно быть пустым. */
+const CLEAR_SECONDS = 1.3;
+const FRONT_BYTES = SENSOR_FRAMES[0].width * SENSOR_FRAMES[0].height * 3;
+
+export interface Thought {
+  /** Где была машина, когда сняли кадры: одометрия, чтобы не терять найденное место при движении. */
+  pose: Pose;
+  steer: number;
+  /** м/с */
+  targetSpeed: number;
+  /** Настоящая скорость машины в этот момент, м/с. */
+  speed: number;
+  /** Вероятности [слой][строка][столбец] по сетке VIEW; null, если модель обучена без зрения. */
+  view: Float32Array | null;
+  /** Вероятности: нет светофора, красный, жёлтый, зелёный. */
+  light: Float32Array | null;
+  /** Насколько сеть хочет в левую полосу шоссе, от 0 до 1; null, если мы не на шоссе. */
+  lane: number | null;
+  /** По какой полосе едем: true левая. */
+  left: boolean;
+}
+
+/**
+ * Нейросеть за рулём. Получает кадры четырёх камер и показания навигатора по неточному GPS.
+ * Больше ничего: ни координат, ни полос, ни списка машин.
+ */
+export class NeuralDriver {
+  /** Последний ответ сети целиком, для экрана «Глазами сети». */
+  thought: Thought | null = null;
+  /** Как ехать. Модель «Как я» стиль не слушает, она повторяет человека. */
+  style: DrivingStyle = CALM;
+  private left = false;
+  private guard = { limit: Infinity, at: -Infinity };
+  private wish = 0;
+  /** С какого момента рядом пусто, с. */
+  private clearSince = -Infinity;
+  private lastChange = -Infinity;
+  private readonly profile: Profile;
+  private readonly nav = new Float32Array(NAV_INPUTS.length);
+
+  /** Последние кадры передней камеры, старые впереди. */
+  private history: Uint8Array[] = [];
+  private readonly distance = new KeepDistance();
+  private lastSim: Simulation | null = null;
+  private lastStep = 0;
+
+  private constructor(profile: Profile) {
+    this.profile = profile;
+  }
+
+  /** null, если модель ещё не обучена. */
+  static async load(profile: Profile): Promise<NeuralDriver | null> {
+    const response = await fetch(`${import.meta.env.BASE_URL}models/${MODEL_FILES[profile]}`, { cache: 'no-store' });
+    if (!response.ok || response.headers.get('content-type')?.includes('html')) return null;
+    await loadModel(profile, new Uint8Array(await response.arrayBuffer()));
+    return new NeuralDriver(profile);
+  }
+
+  /** Едет ли сеть по левой полосе шоссе. */
+  get onLeft(): boolean {
+    return this.left;
+  }
+
+  /** frames: результат SceneView.captureSensors в тот же момент. */
+  decide(sim: Simulation, frames: Uint8Array): Promise<Action> {
+    sim.navigator.inputs(sim.gps, this.nav);
+    const speed = sim.gps.speed;
+    const frontBefore = this.remember(sim, frames);
+    const { aggression, violations } = this.profile === 'rules' ? this.style : CALM;
+    const inputs: Inputs = {
+      nav: { data: this.nav.slice(), dims: [1, this.nav.length] },
+      style: { data: Float32Array.of(aggression, violations, +this.left), dims: [1, 3] },
+    };
+    let offset = 0;
+    for (const { name, width, height } of SENSOR_FRAMES) {
+      const size = width * height * 3;
+      inputs[name] = { data: frames.slice(offset, offset + size), dims: [1, height, width, 3] };
+      offset += size;
+    }
+    const { width, height } = SENSOR_FRAMES[0];
+    inputs.front_before = { data: frontBefore, dims: [1, height, width, 3] };
+    const pose = sim.vehicle.copyPose({ x: 0, y: 0, heading: 0, steer: 0 });
+    // Изгибов улиц сеть при обучении не видела, поэтому о них предупреждает навигатор.
+    const bend = this.profile === 'rules' ? sim.navigator.bendSpeed(aggression) : Infinity;
+    // Перед съездом полосу задаёт маршрут, в остальное время решает сеть.
+    const free = this.profile === 'rules' && sim.navigator.onHighway && sim.navigator.exitDistance() > exitPrepare(aggression) + 40;
+    return this.run(inputs, bend, speed, pose, sim.vehicle.speed, sim.steps * DT, free, aggression);
+  }
+
+  private async run(inputs: Inputs, bend: number, speed: number, pose: Pose, actual: number, now: number, free: boolean, aggression: number): Promise<Action> {
+    const { control, birds_eye: view, light, lane } = await runModel(this.profile, inputs);
+    const [steer, wanted] = control;
+    // Сеть «Как я» должна повторять человека вместе с ошибками, поэтому страховка только у сети по правилам.
+    const { cars, people } = this.profile === 'rules' && view ? readScene(view) : { cars: [], people: [] };
+    const safe = this.profile === 'rules' ? this.distance.limit(cars, speed, pose.steer, now, aggression) : Infinity;
+    this.chooseLane(free ? (lane?.[0] ?? 0) : 0, cars, speed, pose.steer, now, aggression);
+    let targetSpeed = Math.min(wanted, this.remembered(Math.min(safe, yieldToPeople(people, speed, pose.steer)), now), bend);
+    // Стоит и хочет ползти: значит, ждёт. Иначе по чуть-чуть въехала бы в машину впереди или за стоп-линию.
+    if (this.profile === 'rules' && speed < 0.6 && targetSpeed < 1.5) targetSpeed = 0;
+    this.thought = {
+      pose,
+      steer,
+      targetSpeed,
+      speed: actual,
+      view: view ?? null,
+      light: light ?? null,
+      lane: free && lane ? lane[0] : null,
+      left: this.left,
+    };
+    return { steer, throttle: throttleFor(targetSpeed, speed) };
+  }
+
+  /** Вплотную сеть иногда на миг теряет машину или человека, поэтому запрет ехать действует ещё полсекунды. */
+  private remembered(limit: number, now: number): number {
+    if (limit <= this.guard.limit || now - this.guard.at > 0.5) this.guard = { limit, at: now };
+    return this.guard.limit < 3 ? Math.min(limit, this.guard.limit) : limit;
+  }
+
+  /** Сеть говорит, какая полоса лучше. Перестраиваемся, только если она уверена и сама видит, что рядом пусто. */
+  private chooseLane(wish: number, cars: readonly Blob[], speed: number, steer: number, now: number, aggression: number): void {
+    // Один случайный ответ ничего не решает, нужно около полсекунды уверенности.
+    this.wish += (wish - this.wish) * 0.25;
+    const wanted = this.left ? this.wish > 0.4 : this.wish > 0.6;
+    const side = this.left ? LANE : -LANE;
+    const bend = Math.tan(steer) / DEFAULT_VEHICLE.wheelbase / understeer(speed) / 2;
+    for (const { forward, right } of cars) {
+      if (forward > -10 && forward < 9 && Math.abs(right - bend * forward ** 2 - side) < 1.9) this.clearSince = now;
+    }
+    // Сбоку сзади у камер слепая зона, а соседа сеть иногда теряет, поэтому место должно быть пустым подряд.
+    if (wanted === this.left || speed < MIN_CHANGE_SPEED) return;
+    if (now - this.clearSince < CLEAR_SECONDS || now - this.lastChange < 2.5 - 1.3 * aggression) return;
+    this.left = wanted;
+    this.clearSince = now;
+    this.lastChange = now;
+  }
+
+  /** Запоминает кадр и возвращает тот, что был FRAME_GAP решений назад (или самый старый). После сброса или паузы история начинается заново. */
+  private remember(sim: Simulation, frames: Uint8Array): Uint8Array {
+    const passed = sim.steps - this.lastStep;
+    if (sim !== this.lastSim || passed <= 0 || passed > DECISION_STEPS * 2) {
+      this.history = [];
+      this.distance.reset();
+      this.left = false;
+      this.guard = { limit: Infinity, at: -Infinity };
+      this.wish = 0;
+      this.clearSince = -Infinity;
+      this.lastChange = -Infinity;
+    }
+    this.lastSim = sim;
+    this.lastStep = sim.steps;
+    this.history.push(frames.slice(0, FRONT_BYTES));
+    if (this.history.length > FRAME_GAP + 1) this.history.shift();
+    return this.history[0];
+  }
+}
