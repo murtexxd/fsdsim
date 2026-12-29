@@ -5,6 +5,7 @@ import type { Simulation } from '../core/simulation.ts';
 import { DatasetWriter } from '../env/dataset.ts';
 import { SENSOR_BYTES, SENSOR_CAMERAS, SENSOR_FRAMES } from '../render3d/cameraRig.ts';
 import { drawTruth, lightAhead } from '../sensors/birdsEye.ts';
+import { CAR_FIELDS, CAR_SLOTS, listObjects, PERSON_FIELDS, PERSON_SLOTS } from '../sensors/objects.ts';
 import { LAYER, VIEW } from '../sensors/viewGrid.ts';
 import { NAV_INPUTS } from '../sensors/navigator.ts';
 
@@ -34,6 +35,9 @@ export function createWriter(source: Source): DatasetWriter {
       { name: 'style', size: 3 },
       // Полоса, которую выбрал бы учитель, или -1.
       { name: 'lane', size: 1 },
+      // Правильный ответ: машины и люди вокруг (src/sensors/objects.ts).
+      { name: 'cars', size: CAR_SLOTS * CAR_FIELDS },
+      { name: 'people', size: PERSON_SLOTS * PERSON_FIELDS },
     ],
     { source, navNames: NAV_INPUTS, cameras: SENSOR_CAMERAS, layers: Object.keys(LAYER) },
     // Модель «как я» берёт готовое зрение, поэтому в записи человека правильный вид сверху не нужен.
@@ -55,11 +59,12 @@ export function addSample(
   left = false,
 ): void {
   const v = sim.vehicle;
+  const objects = listObjects(sim);
   let images = frames;
   if (writer.frameSpecs.length > SENSOR_FRAMES.length) {
     images = new Uint8Array(SENSOR_BYTES + VIEW.rows * VIEW.cols);
     images.set(frames);
-    drawTruth(sim, images.subarray(SENSOR_BYTES));
+    drawTruth(sim, images.subarray(SENSOR_BYTES), objects);
   }
   writer.add(
     [
@@ -76,6 +81,8 @@ export function addSample(
       [parking ? 0 : 1],
       [style.aggression, style.violations, +left],
       [plan && !parking ? plan.lane : -1],
+      objects.cars,
+      objects.people,
     ],
     images,
   );

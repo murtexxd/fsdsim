@@ -314,13 +314,20 @@ body[data-view='net'][data-eyes='input'] #net-input {
 
 #net-frames {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  align-items: start;
   align-content: start;
   gap: var(--gap);
 }
 
+/* Форму каждой картинки задаёт netInput.ts по размеру кадра. */
 #net-frames .frame {
-  aspect-ratio: 16 / 9;
+  grid-column: span 2;
+}
+
+#net-frames .far,
+#net-frames .front_before {
+  grid-column: span 3;
 }
 
 #net-frames .front {
@@ -538,7 +545,7 @@ figure .icon {
 
 .camera {
   position: relative;
-  aspect-ratio: 16 / 9;
+  aspect-ratio: 2;
 }
 
 /* Окна */

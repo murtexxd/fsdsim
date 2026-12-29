@@ -5,10 +5,11 @@ import { byId, h, setText } from './dom.ts';
 /** Картинки, которые получает сеть: имя входа, подпись и место на экране (см. #net-input в style.css). */
 const FRAMES = [
   { input: 'front', label: 'Перед' },
+  { input: 'far', label: 'Перед, даль крупно' },
+  { input: 'front_before', label: 'Перед 0,3 с назад' },
   { input: 'left', label: 'Слева' },
   { input: 'rear', label: 'Зад' },
   { input: 'right', label: 'Справа' },
-  { input: 'front_before', label: 'Раньше' },
 ] as const;
 
 /** Экран «Что она видит»: байты кадров и числа ровно такие, какие ушли в сеть, без сглаживания и улучшений. */
@@ -38,11 +39,12 @@ export class NetInput {
     setText(this.missing, missing);
     if (!thought || thought === this.shown) return; // новые кадры приходят 10 раз в секунду
     this.shown = thought;
-    for (const { input, label, canvas, caption, ctx } of this.frames) {
+    for (const { input, label, canvas, caption, el, ctx } of this.frames) {
       const { data, dims } = thought.inputs[input];
       const [, height, width] = dims;
       if (canvas.width !== width || canvas.height !== height) {
         Object.assign(canvas, { width, height });
+        el.style.aspectRatio = `${width} / ${height}`;
         setText(caption, `${label}, ${width}×${height}`);
       }
       const image = ctx.createImageData(width, height);

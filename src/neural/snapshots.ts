@@ -3,8 +3,10 @@ import type { Simulation } from '../core/simulation.ts';
 import { REAR_TO_CENTER, Space } from '../parking/space.ts';
 
 /** Доля снимков у парковок и доля снимков под случайным углом, а не вдоль дороги. */
-const NEAR_PARKING = 0.8;
-const ANY_ANGLE = 0.55;
+const NEAR_PARKING = 0.4;
+const ANY_ANGLE = 0.4;
+/** Доля снимков, где люди идут прямо по дороге перед машиной. В обычной езде такого почти нет, а не заметить их нельзя. */
+const ON_ROAD = 0.7;
 
 /**
  * Ставит машину в случайное место под случайным углом. Один такой кадр учит зрение лучше,
@@ -43,4 +45,30 @@ export function placeAnywhere(sim: Simulation, rng: Rng, centerX: number, center
     return true;
   }
   return false;
+}
+
+/** Для одного снимка выводит нескольких пешеходов на дорогу перед машиной. Возвращает функцию, которая ставит их обратно. */
+export function sendPeopleOnRoad(sim: Simulation, rng: Rng): () => void {
+  const { city, traffic, vehicle: v } = sim;
+  if (!rng.chance(ON_ROAD)) return () => {};
+  const cos = Math.cos(v.heading);
+  const sin = Math.sin(v.heading);
+  const cars = [
+    ...traffic.cars.map((c) => c.vehicle),
+    ...city.parking.near(v.x, v.y, 50).flatMap((bay) => bay.slots.flatMap(({ car }) => (car ? [car] : []))),
+  ];
+  const moved = [...traffic.pedestrians].sort(() => rng.range(-1, 1)).slice(0, 1 + rng.int(5));
+  const before = moved.map(({ x, y, prevX, prevY, vx, vy }) => ({ x, y, prevX, prevY, vx, vy }));
+  for (const person of moved) {
+    // Близкие важнее, поэтому их больше.
+    const forward = 3.2 + 42 * rng.range(0, 1) ** 1.6;
+    const right = rng.range(-1, 1) * (2.5 + forward * 0.2);
+    const x = v.x + cos * forward - sin * right;
+    const y = v.y + sin * forward + cos * right;
+    if (cars.some((c) => Math.hypot(c.x - x, c.y - y) < 2.7)) continue;
+    const way = rng.range(-Math.PI, Math.PI);
+    const pace = rng.range(0, 1.8);
+    Object.assign(person, { x, y, prevX: x, prevY: y, vx: Math.cos(way) * pace, vy: Math.sin(way) * pace });
+  }
+  return () => moved.forEach((person, i) => Object.assign(person, before[i]));
 }

@@ -3,7 +3,8 @@ import wasmUrl from 'onnxruntime-web/ort-wasm-simd-threaded.wasm?url';
 import type { Inputs, Outputs, Request, Response } from './inference.ts';
 
 env.wasm.wasmPaths = { wasm: wasmUrl };
-env.wasm.numThreads = 1;
+// Двух ядер хватает, чтобы сеть отвечала вовремя, остальные нужны странице и физике.
+env.wasm.numThreads = self.crossOriginIsolated ? 2 : 1;
 
 const sessions = new Map<string, InferenceSession>();
 /** Запросы идут строго по очереди: сессия не умеет считать два сразу. */

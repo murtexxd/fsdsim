@@ -18,7 +18,7 @@ function answer(at: number, pose: Pose, car: { forward: number; right: number } 
     view[k] = +(Math.abs(right) < 6);
     if (car && Math.abs(forward - car.forward) < 2.2 && Math.abs(right - car.right) < 1) view[CELLS * 2 + k] = 1;
   }
-  return { inputs: {}, pose: { ...pose }, at, steer: 0, targetSpeed: 10, speed: 10, view, light: null, lane: null, left: false };
+  return { inputs: {}, pose: { ...pose }, at, steer: 0, targetSpeed: 10, speed: 10, view, objects: null, light: null, lane: null, left: false };
 }
 
 /** Едем вперёд со скоростью speed. car(t) место машины в городе. Возвращает, где она видна в каждом кадре. */
@@ -66,7 +66,7 @@ test('экран сети: пропуск ответа не мигает, слу
   const flash = drive(new SteadyScene(), 0, (_, i) => (i === 10 ? 15 : null));
   assert.ok(Math.max(...flash.map((s) => s.alpha)) < 0.35);
   const gone = drive(new SteadyScene(), 0, (t) => (t < 2 ? 15 : null));
-  assert.equal(gone.filter((s) => s.t < 3).at(-1)!.count, 0);
+  assert.equal(gone.filter((s) => s.t < 3.5).at(-1)!.count, 0);
 });
 
 test('экран сети: накопленная дорога остаётся на месте, когда машина едет и поворачивает', () => {

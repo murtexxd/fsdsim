@@ -282,7 +282,7 @@ export class Session {
     if (distance > 14 || distance < 4 || Math.abs(Math.sin((spot.angle - heading) * 2)) > 0.35) return;
     let best: Spot | null = null;
     let bestDist = 1.3;
-    for (const slot of readScene(thought.view).slots) {
+    for (const slot of readScene(thought.view, thought.objects).slots) {
       const seen = toCity(slot, thought.pose);
       const d = Math.hypot(seen.x - spot.x, seen.y - spot.y);
       if (d < bestDist && slot.parallel === this.parallel) {

@@ -6,8 +6,9 @@ import { CALM, type DrivingStyle } from '../control/style.ts';
 import { SENSOR_FRAMES } from '../render3d/cameraRig.ts';
 import type { Profile } from './api.ts';
 import { NAV_INPUTS } from '../sensors/navigator.ts';
-import { KeepDistance, yieldToPeople } from './keepDistance.ts';
+import { KeepDistance, yieldToCars, yieldToPeople } from './keepDistance.ts';
 import { readScene, type Blob } from './perception.ts';
+import { CARS, PEOPLE, Watch } from './watch.ts';
 import { loadModel, runModel, type Inputs } from './inference.ts';
 
 const MODEL_FILES: Record<Profile, string> = { rules: 'driver.onnx', mine: 'mine.onnx' };
@@ -36,6 +37,8 @@ export interface Thought {
   speed: number;
   /** Вероятности [слой][строка][столбец] по сетке VIEW; null, если модель обучена без зрения. */
   view: Float32Array | null;
+  /** Где центры машин и людей, куда они повёрнуты и едут; читает readObjects. */
+  objects: Float32Array | null;
   /** Вероятности: нет светофора, красный, жёлтый, зелёный. */
   light: Float32Array | null;
   /** Насколько сеть хочет в левую полосу шоссе, от 0 до 1; null, если мы не на шоссе. */
@@ -65,6 +68,8 @@ export class NeuralDriver {
   /** Последние кадры передней камеры, старые впереди. */
   private history: Uint8Array[] = [];
   private readonly distance = new KeepDistance();
+  private readonly cars = new Watch(CARS);
+  private readonly people = new Watch(PEOPLE);
   private lastSim: Simulation | null = null;
   private lastStep = 0;
 
@@ -117,13 +122,15 @@ export class NeuralDriver {
   }
 
   private async run(inputs: Inputs, bend: number, speed: number, pose: Pose, actual: number, now: number, free: boolean, aggression: number): Promise<Action> {
-    const { control, birds_eye: view, light, lane } = await runModel(this.profile, inputs);
+    const { control, birds_eye: view, light, lane, objects } = await runModel(this.profile, inputs);
     const [steer, wanted] = control;
     // Сеть «Как я» должна повторять человека вместе с ошибками, поэтому страховка только у сети по правилам.
-    const { cars, people } = this.profile === 'rules' && view ? readScene(view) : { cars: [], people: [] };
+    const scene = this.profile === 'rules' && view ? readScene(view, objects) : { cars: [], people: [] };
+    const cars = this.cars.update(scene.cars, pose, now);
+    const people = this.people.update(scene.people, pose, now);
     const safe = this.profile === 'rules' ? this.distance.limit(cars, speed, pose.steer, now, aggression) : Infinity;
     this.chooseLane(free ? (lane?.[0] ?? 0) : 0, cars, speed, pose.steer, now, aggression);
-    let targetSpeed = Math.min(wanted, this.remembered(Math.min(safe, yieldToPeople(people, speed, pose.steer)), now), bend);
+    let targetSpeed = Math.min(wanted, this.remembered(Math.min(safe, yieldToPeople(people, speed, pose.steer), yieldToCars(cars, speed, pose.steer)), now), bend);
     // Стоит и хочет ползти: значит, ждёт. Иначе по чуть-чуть въехала бы в машину впереди или за стоп-линию.
     if (this.profile === 'rules' && speed < 0.6 && targetSpeed < 1.5) targetSpeed = 0;
     this.thought = {
@@ -134,6 +141,7 @@ export class NeuralDriver {
       targetSpeed,
       speed: actual,
       view: view ?? null,
+      objects: objects ?? null,
       light: light ?? null,
       lane: free && lane ? lane[0] : null,
       left: this.left,
@@ -171,6 +179,8 @@ export class NeuralDriver {
     const anew = sim !== this.lastSim || passed <= 0 || passed > DECISION_STEPS * 2;
     if (anew) {
       this.distance.reset();
+      this.cars.reset();
+      this.people.reset();
       this.left = false;
       this.guard = { limit: Infinity, at: -Infinity };
       this.wish = 0;

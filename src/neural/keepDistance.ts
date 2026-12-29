@@ -1,5 +1,6 @@
-import { lerp } from '../core/math.ts';
+import { clamp, lerp } from '../core/math.ts';
 import { DEFAULT_VEHICLE, understeer } from '../core/vehicle.ts';
+import type { SeenObject } from './objects.ts';
 import type { Blob } from './perception.ts';
 
 /** Страховка начинает следить за машиной только быстрее этой скорости, м/с: в городе сеть справляется сама. */
@@ -68,13 +69,73 @@ export class KeepDistance {
   }
 }
 
+/** На сколько секунд вперёд смотреть, не пересечётся ли наш путь с чужим. */
+const FORESEE = 2.4;
+/** Запас вокруг машины при таком предсказании, м. */
+const CLEARANCE = 0.35;
+/** Медленнее этого, м/с, машина считается стоящей: сама она к нам не приедет. */
+const MOVING = 1.2;
+
+/**
+ * С какой скоростью можно ехать, чтобы пропустить машину, которая едет наперерез, м/с.
+ * Место и скорость машин даёт Watch. Попутными занимается KeepDistance.
+ */
+export function yieldToCars(cars: readonly Blob[], speed: number, steer: number): number {
+  const bend = Math.tan(steer) / DEFAULT_VEHICLE.wheelbase / understeer(speed);
+  // Стоя на месте, проверяем, что будет, если тронуться.
+  const pace = Math.max(speed, 3);
+  let limit = Infinity;
+  for (const car of cars) {
+    const { speedForward: vf, speedRight: vr } = car as Partial<SeenObject>;
+    if (vf === undefined || vr === undefined || Math.hypot(vf, vr) < MOVING) continue;
+    if (car.forward < -1 || Math.abs(Math.sin(Math.atan2(vr, vf))) < 0.35) continue;
+    const angle = Math.atan2(vr, vf);
+    for (let t = 0.2; t <= FORESEE; t += 0.2) {
+      const s = pace * t;
+      const turn = bend * s;
+      const me = { forward: s * Math.cos(turn / 2), right: s * Math.sin(turn / 2), angle: turn };
+      if (!touches(me, { forward: car.forward + vf * t, right: car.right + vr * t, angle })) continue;
+      limit = Math.min(limit, Math.sqrt(6 * Math.max(s - 2, 0)));
+      break;
+    }
+  }
+  // Почти остановились: лучше постоять и пропустить, чем ползти под удар.
+  return limit < 2.5 || (speed < 1 && limit < Infinity) ? 0 : limit;
+}
+
+interface Spot {
+  forward: number;
+  right: number;
+  angle: number;
+}
+
+/** Задевают ли друг друга две машины обычного размера: каждая заменена тремя кругами. */
+function touches(a: Spot, b: Spot): boolean {
+  const { length, width } = DEFAULT_VEHICLE;
+  const reach = (length - width) / 2;
+  for (const i of [-reach, 0, reach]) {
+    for (const k of [-reach, 0, reach]) {
+      const df = a.forward + Math.cos(a.angle) * i - b.forward - Math.cos(b.angle) * k;
+      const dr = a.right + Math.sin(a.angle) * i - b.right - Math.sin(b.angle) * k;
+      if (Math.hypot(df, dr) < width + CLEARANCE) return true;
+    }
+  }
+  return false;
+}
+
 /** С какой скоростью можно ехать, чтобы остановиться перед людьми, которых сеть видит на пути или у самого его края, м/с. */
 export function yieldToPeople(people: readonly Blob[], speed: number, steer: number): number {
   const bend = Math.tan(steer) / DEFAULT_VEHICLE.wheelbase / understeer(speed) / 2;
   const nose = DEFAULT_VEHICLE.length / 2;
   let limit = Infinity;
-  for (const { forward, right } of people) {
-    if (forward < nose - 0.5 || forward > 22 || Math.abs(right - bend * forward ** 2) > PERSON_SIDE) continue;
+  for (const person of people) {
+    const { forward, right } = person;
+    if (forward < nose - 0.5 || forward > 22) continue;
+    const side = right - bend * forward ** 2;
+    // Кто идёт к нашему пути, тот может оказаться на нём, пока мы доедем.
+    const walk = (person as Partial<SeenObject>).speedRight ?? 0;
+    const later = side + clamp(walk, -2, 2) * Math.min((forward - nose) / Math.max(speed, 2), 1.5);
+    if (Math.min(Math.abs(side), Math.abs(later)) > PERSON_SIDE && side * later > 0) continue;
     limit = Math.min(limit, Math.sqrt(9 * Math.max(forward - nose - 1.8, 0)));
   }
   return limit;

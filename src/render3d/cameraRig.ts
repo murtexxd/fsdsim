@@ -5,29 +5,49 @@ import { SENSOR_LAYER } from './surface.ts';
 export const CAMERA_IDS = ['front', 'rear', 'left', 'right'] as const;
 export type CameraId = (typeof CAMERA_IDS)[number];
 
-/** Положение на машине (вперёд, вверх, вправо), поворот вправо и наклон вниз в градусах. */
-const MOUNTS: Record<CameraId, { pos: [number, number, number]; yaw: number; pitch: number; fov: number }> = {
-  front: { pos: [2, 1.2, 0], yaw: 0, pitch: 3, fov: 50 },
-  rear: { pos: [-2.15, 1.1, 0], yaw: 180, pitch: 8, fov: 58 },
-  left: { pos: [0.5, 1.15, -1], yaw: -75, pitch: 6, fov: 58 },
-  right: { pos: [0.5, 1.15, 1], yaw: 75, pitch: 6, fov: 58 },
+/**
+ * Положение на машине (вперёд, вверх, вправо), поворот вправо и наклон вниз, обзор по горизонтали в градусах и форма кадра.
+ * Передняя стоит под крышей за лобовым стеклом. Обзоры соседних камер перекрываются, поэтому слепых зон вокруг машины нет.
+ */
+const MOUNTS: Record<CameraId, { pos: [number, number, number]; yaw: number; pitch: number; across: number; aspect: number }> = {
+  front: { pos: [0.62, 1.38, 0], yaw: 0, pitch: 2, across: 92, aspect: 256 / 112 },
+  rear: { pos: [-2.15, 1.1, 0], yaw: 180, pitch: 7, across: 100, aspect: 2 },
+  left: { pos: [0.5, 1.15, -1], yaw: -90, pitch: 9, across: 106, aspect: 2 },
+  right: { pos: [0.5, 1.15, 1], yaw: 90, pitch: 9, across: 106, aspect: 2 },
 };
 
-const VIEW = { width: 320, height: 180 };
+/** Ширина картинок для окошек и зеркал, пикселей. */
+const TILE_WIDTH = 360;
 
-/** Кадры, которые видит нейросеть. Передняя камера важнее, поэтому подробнее. */
-export const SENSOR_FRAMES: (FrameSpec & { name: CameraId })[] = [
-  { name: 'front', width: 160, height: 90 },
-  { name: 'rear', width: 64, height: 36 },
-  { name: 'left', width: 64, height: 36 },
-  { name: 'right', width: 64, height: 36 },
+interface SensorFrame extends FrameSpec {
+  name: CameraId | 'far';
+  camera: CameraId;
+  /** Вырезка из кадра, увеличенного в zoom раз: левый верхний угол в его пикселях. */
+  crop?: { zoom: number; x: number; y: number };
+}
+
+/**
+ * Кадры, которые видит нейросеть. Передняя камера важнее, поэтому подробнее.
+ * far это не пятая камера, а середина переднего кадра с двойной чёткостью: там дальние машины и люди.
+ */
+export const SENSOR_FRAMES: SensorFrame[] = [
+  { name: 'front', camera: 'front', width: 256, height: 112 },
+  { name: 'rear', camera: 'rear', width: 96, height: 48 },
+  { name: 'left', camera: 'left', width: 96, height: 48 },
+  { name: 'right', camera: 'right', width: 96, height: 48 },
+  { name: 'far', camera: 'front', width: 128, height: 48, crop: { zoom: 2, x: 192, y: 82 } },
 ];
 export const SENSOR_BYTES = SENSOR_FRAMES.reduce((n, f) => n + f.width * f.height * 3, 0);
 
+const radians = THREE.MathUtils.degToRad;
+/** Обзор по вертикали, градусы. */
+const fovOf = ({ across, aspect }: { across: number; aspect: number }) => THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(radians(across) / 2) / aspect));
+
 /** Где стоят камеры: сеть учится по этим числам переносить картинку на вид сверху. */
-export const SENSOR_CAMERAS = SENSOR_FRAMES.map(({ name, width, height }) => {
-  const { pos, yaw, fov } = MOUNTS[name];
-  return { name, forward: pos[0], right: pos[2], yaw, fov, aspect: width / height };
+export const SENSOR_CAMERAS = SENSOR_FRAMES.map(({ name, camera, width, height, crop }) => {
+  const mount = MOUNTS[camera];
+  const share = crop ? width / (SENSOR_FRAMES.find((f) => f.name === camera)!.width * crop.zoom) : 1;
+  return { name, forward: mount.pos[0], right: mount.pos[2], yaw: mount.yaw, across: THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(radians(mount.across) / 2) * share)), width, height };
 });
 
 function target(width: number, height: number): THREE.WebGLRenderTarget {
@@ -48,20 +68,32 @@ export class CameraRig {
     ...f,
     target: target(f.width, f.height),
     rgba: new Uint8Array(f.width * f.height * 4),
+    lens: new THREE.PerspectiveCamera(),
   }));
   private next = 0;
 
   constructor(car: THREE.Object3D) {
     for (const id of CAMERA_IDS) {
-      const { pos, yaw, pitch, fov } = MOUNTS[id];
-      const camera = new THREE.PerspectiveCamera(fov, VIEW.width / VIEW.height, 0.1, 400);
+      const { pos, yaw, pitch, aspect } = MOUNTS[id];
+      const camera = new THREE.PerspectiveCamera(fovOf(MOUNTS[id]), aspect, 0.1, 400);
       camera.position.set(...pos);
       // Камера three.js смотрит вдоль -z, а машина едет вдоль +x.
       camera.rotation.set(-THREE.MathUtils.degToRad(pitch), -THREE.MathUtils.degToRad(90 + yaw), 0, 'YXZ');
       camera.layers.enable(SENSOR_LAYER);
       car.add(camera);
       this.cameras[id] = camera;
-      this.targets[id] = target(VIEW.width, VIEW.height);
+      this.targets[id] = target(TILE_WIDTH, Math.round(TILE_WIDTH / aspect));
+    }
+    for (const s of this.sensors) {
+      const whole = this.cameras[s.camera];
+      if (!s.crop) {
+        s.lens = whole;
+        continue;
+      }
+      const { width, height } = SENSOR_FRAMES.find((f) => f.name === s.camera)!;
+      s.lens = whole.clone();
+      s.lens.setViewOffset(width * s.crop.zoom, height * s.crop.zoom, s.crop.x, s.crop.y, s.width, s.height);
+      car.add(s.lens);
     }
   }
 
@@ -93,7 +125,7 @@ export class CameraRig {
   private shoot(renderer: THREE.WebGLRenderer, scene: THREE.Scene): void {
     for (const s of this.sensors) {
       renderer.setRenderTarget(s.target);
-      renderer.render(scene, this.cameras[s.name]);
+      renderer.render(scene, s.lens);
     }
     renderer.setRenderTarget(null);
   }

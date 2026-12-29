@@ -19,7 +19,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from model import GRID_COLS, GRID_ROWS, LAYERS, SPEED_SCALE, Driver
+from model import AHEAD, CAR_SPEED, CELL, GRID_COLS, GRID_ROWS, LAYERS, OBJECTS, PERSON_SPEED, SIDE, SPEED_SCALE, Driver
 from nrec import load
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -63,10 +63,89 @@ VIEWS_PER_BATCH = 96
 MAX_STEPS = 500
 
 
+# Поля строки со списком машин и людей; те же числа в src/sensors/objects.ts.
+CAR_FIELDS, PERSON_FIELDS = 6, 5
+COARSE = CELL * 2
+
+
+def draw_objects(cars, people, moving, device):
+    """Списки машин и людей -> правильный ответ по клеткам, сетка весов для центров и для сдвигов.
+
+    moving: False у отдельных снимков: по одному кадру скорость не понять, и её там не спрашиваем.
+    """
+    rows, cols = GRID_ROWS // 2, GRID_COLS // 2
+    f = (AHEAD - (torch.arange(rows, device=device) + 0.5) * COARSE).view(1, 1, -1, 1)
+    r = ((torch.arange(cols, device=device) + 0.5) * COARSE - SIDE).view(1, 1, 1, -1)
+    n = len(cars)
+    truth = torch.zeros(n, OBJECTS, rows, cols, device=device)
+    asked = torch.ones(n, 2, rows, cols, device=device)
+    fit = torch.zeros(n, OBJECTS, rows, cols, device=device)
+    for kind, (things, sigma) in enumerate(((cars, 1.0), (people, 0.7))):
+        there = ~torch.isnan(things[:, :, 0])
+        things = torch.nan_to_num(things, nan=1e4)
+        x, y, hidden = things[:, :, 0, None, None], things[:, :, 1, None, None], things[:, :, -1] > 0.5
+        df, dr = x - f, y - r
+        far = df**2 + dr**2
+        # Клетка, где центр на самом деле лежит, всегда получает единицу, остальные меньше.
+        home = ((df.abs() <= COARSE / 2) & (dr.abs() <= COARSE / 2)).float()
+        heat = torch.maximum(torch.exp(-far / (2 * sigma**2)), home)
+        shown = (there & ~hidden)[:, :, None, None]
+        truth[:, kind] = (heat * shown).amax(1)
+        # Закрытых от нас не требуем видеть, но и не ругаем, если сеть о них догадалась.
+        secret = (heat * (there & hidden)[:, :, None, None]).amax(1)
+        asked[:, kind] = ((secret < 0.2) | (truth[:, kind] > secret)).float()
+        # Каждая клетка отвечает за ближайший к ней предмет.
+        nearest = torch.where(shown, far, torch.inf).argmin(1, keepdim=True)
+        weight = heat.gather(1, nearest)[:, 0] * shown.expand_as(heat).gather(1, nearest)[:, 0]
+        # Вдали метр ошибки простительнее, чем вблизи.
+        weight = weight * (weight > 0.3) / (1 + f[:, 0].abs() / 25)
+        pick = lambda v: v.expand_as(heat).gather(1, nearest)[:, 0]
+        field = lambda k: pick(things[:, :, k, None, None])
+        if kind == 0:
+            values = [pick(df), pick(dr), field(2).cos(), field(2).sin(), field(3) / CAR_SPEED, field(4) / CAR_SPEED]
+            first, speeds = 2, (4, 5)
+        else:
+            values = [pick(df), pick(dr), field(2) / PERSON_SPEED, field(3) / PERSON_SPEED]
+            first, speeds = 8, (2, 3)
+        for k, v in enumerate(values):
+            truth[:, first + k] = v * (weight > 0)
+            fit[:, first + k] = weight * (moving.view(-1, 1, 1) if k in speeds else 1)
+    return truth, asked, fit
+
+
+def object_loss(guess, truth, asked, fit):
+    """Центры учатся как в CenterNet: трудные клетки весят больше, клетки рядом с центром почти не штрафуются."""
+    total = 0
+    for kind, weight in ((0, 1.0), (1, 1.3)):
+        logit, heat = guess[:, kind], truth[:, kind]
+        p = logit.sigmoid()
+        center = (heat > 0.999).float()
+        hit = -F.logsigmoid(logit) * (1 - p) ** 2 * center
+        miss = -F.logsigmoid(-logit) * p**2 * (1 - heat) ** 4 * (1 - center)
+        total = total + weight * ((hit + miss) * asked[:, kind]).sum() / center.sum().clamp(min=1)
+    off = F.smooth_l1_loss(guess[:, 2:], truth[:, 2:], beta=0.2, reduction="none") * fit[:, 2:]
+    cars, people = off[:, :6].sum() / fit[:, 2].sum().clamp(min=1), off[:, 6:].sum() / fit[:, 8].sum().clamp(min=1)
+    return total + cars + people
+
+
+def score_objects(guess, truth, asked):
+    """Для отчёта: сколько центров верно найдено, сколько названо, сколько есть и суммарный промах в метрах."""
+    out = []
+    for kind, (first, reach) in enumerate(((2, 2), (8, 1))):
+        p = guess[:, kind].sigmoid()
+        peak = (p == F.max_pool2d(p.unsqueeze(1), 3, 1, 1)[:, 0]) & (p > 0.4) & (asked[:, kind] > 0)
+        real = truth[:, kind] > 0.999
+        near = lambda m: F.max_pool2d(m.float().unsqueeze(1), 2 * reach + 1, 1, reach)[:, 0] > 0
+        both = peak & (truth[:, kind] > 0.3)
+        miss = (guess[:, first : first + 2] - truth[:, first : first + 2]).square().sum(1).sqrt()
+        out.append(torch.stack([(peak & near(real)).sum(), peak.sum(), (real & near(peak)).sum(), real.sum(), (miss * both).sum(), both.sum()]))
+    return torch.stack(out).float()
+
+
 class Data:
     def __init__(self, files):
         self.frames, nav, y, reasons, index, weight, before = [], [], [], [], [], [], []
-        lights, seen, drives, styles, lanes, speeds = [], [], [], [], [], []
+        lights, seen, drives, styles, lanes, speeds, cars, people, moving = [], [], [], [], [], [], [], [], []
         self.specs, self.cameras = None, None
         for number, path in enumerate(files):
             columns, frames, header = load(path)
@@ -78,6 +157,9 @@ class Data:
             # Старые записи и езда человека без вида сверху: по ним учится только вождение.
             has_view = len(header["meta"].get("layers", [])) == LAYERS and len(header["frames"]) > len(specs)
             seen.append(np.full(len(frames), has_view))
+            cars.append(columns["cars"].reshape(len(frames), -1, CAR_FIELDS))
+            people.append(columns["people"].reshape(len(frames), -1, PERSON_FIELDS))
+            moving.append(columns["episode"][:, 0] >= 0)
             lights.append(columns["light"][:, 0] if "light" in columns else np.full(len(frames), -1))
             # 0 у манёвров парковки: они учат только зрение.
             drives.append(columns["drives"][:, 0].copy() if "drives" in columns else np.ones(len(frames), np.float32))
@@ -119,6 +201,7 @@ class Data:
         self.speed = np.concatenate(speeds).astype(np.float32)
         self.style = np.concatenate(styles).astype(np.float32)
         self.lane = np.concatenate(lanes).astype(np.float32)
+        self.cars, self.people, self.moving = np.concatenate(cars), np.concatenate(people), np.concatenate(moving)
 
     def read(self, rows):
         """Читает строки с диска. Работает в отдельном потоке, пока видеокарта считает прошлый шаг."""
@@ -139,6 +222,8 @@ class Data:
         answers["drives"], answers["style"], answers["lane"] = self.drives[rows], self.style[rows], self.lane[rows]
         answers["speed"] = self.speed[rows]
         answers["grid"] = grid.reshape(-1, GRID_ROWS, GRID_COLS)
+        for name in ("cars", "people", "moving"):
+            answers[name] = getattr(self, name)[rows[shown]].astype(np.float32)
         return images, before, self.nav[rows], answers
 
     def batch(self, raw, device):
@@ -173,9 +258,9 @@ def layers(grid):
 
 
 def losses(model, views, nav, answers):
-    ahead, sides, front_sharp, sides_sharp = model.see(*views)
-    seen = model.birds_eye.features(ahead, sides, front_sharp, sides_sharp)
-    out, reasons, light, lane = model.think(ahead, sides, nav, seen, answers["style"])
+    ahead, sides, far, *sharp = model.see(*views)
+    seen = model.birds_eye.features(ahead, sides, far, *sharp)
+    out, reasons, light, lane = model.think(ahead, sides, far, nav, seen, answers["style"])
     y = answers["y"]
     drives = answers["drives"]
     share = drives / drives.sum().clamp(min=1)
@@ -197,16 +282,21 @@ def losses(model, views, nav, answers):
     signal = F.cross_entropy(light, answers["light"].clamp(min=0), reduction="none")
     total = total + 0.1 * (signal * lit).sum() / lit.sum().clamp(min=1)
 
-    shown, overlap = answers["shown"], None
+    shown, overlap, found = answers["shown"], None, None
     if len(shown):
         drawn = model.birds_eye.fine(seen[shown])
         truth = layers(answers["grid"])
         # Людей и машин в кадре мало, поэтому их клетки весят больше.
         heavy = torch.tensor([1, 3, 4, 12, 6, 15, 15, 15], device=y.device).view(1, -1, 1, 1)
         total = total + 0.5 * F.binary_cross_entropy_with_logits(drawn, truth, pos_weight=heavy)
+        things = model.birds_eye.things(seen[shown], answers.get("pace", nav)[shown])
+        real = draw_objects(answers["cars"], answers["people"], answers["moving"], y.device)
+        total = total + 0.25 * object_loss(things, *real)
+        if not model.training:
+            found = score_objects(things, *real[:2])
         guess = (drawn > 0).float()
         overlap = torch.stack([(guess * truth).sum((0, 2, 3)), torch.maximum(guess, truth).sum((0, 2, 3))])
-    return total, error, overlap, right
+    return total, error, overlap, right, found
 
 
 def export(model, specs, nav_size, path, can_show):
@@ -217,7 +307,7 @@ def export(model, specs, nav_size, path, can_show):
     partial = path.with_suffix(".tmp")
     names = [s[0] for s in specs] + ["nav", "style"]
     torch.onnx.export(
-        model.cpu().eval(), tuple(example), str(partial), input_names=names, output_names=["control", "birds_eye", "light", "lane"],
+        model.cpu().eval(), tuple(example), str(partial), input_names=names, output_names=["control", "birds_eye", "light", "lane", "objects"],
         opset_version=17, dynamo=False,
     )  # fmt: skip
     if not can_show:
@@ -236,7 +326,7 @@ def borrow_vision(model, device):
     if not source.exists():
         return False
     weights = torch.load(source, map_location=device)
-    vision = {k: v for k, v in weights.items() if k.startswith((*Driver.VISION, "front_high.", "side_high.", "light."))}
+    vision = {k: v for k, v in weights.items() if k.startswith((*Driver.VISION, "front_high.", "side_high.", "far_high.", "light."))}
     try:
         missing = model.load_state_dict(vision, strict=False).missing_keys
     except RuntimeError:
@@ -251,7 +341,7 @@ def borrow_vision(model, device):
 def train_mode(model):
     """Замороженные части остаются в режиме проверки, иначе их статистика уплывёт."""
     model.train()
-    for part in (model.front_low, model.side_low, model.birds_eye):
+    for part in (model.front_low, model.side_low, model.far_low, model.birds_eye):
         if not next(part.parameters()).requires_grad:
             part.eval()
 
@@ -341,6 +431,8 @@ def main():
         train_mode(model)
         for step in range(steps):
             views, nav, answers = data.batch(next(source), device)
+            # Рулю скорость иногда прячем, а чтобы узнать скорость других машин, она нужна всегда.
+            answers["pace"] = nav
             views, nav = augment(views, nav)
             loss, *_ = losses(model, views, nav, answers)
             optimizer.zero_grad()
@@ -353,14 +445,15 @@ def main():
                 left = (time.time() - started) * (1 / done - 1) / 60 if done > 0.01 else None
                 report("Учится" + (f", осталось примерно {max(round(left), 1)} мин" if left else ""), done)
         model.eval()
-        errors, overlaps, choices = [], [], []
+        errors, overlaps, choices, finds = [], [], [], []
         with torch.no_grad():
             for chunk in np.array_split(check, max(len(check) // 128, 1)):
-                _, error, overlap, right = losses(model, *data.batch(data.read(chunk), device))
+                _, error, overlap, right, found = losses(model, *data.batch(data.read(chunk), device))
                 errors.append(error.cpu().numpy())
                 choices.append(right.cpu().numpy())
                 if overlap is not None:
                     overlaps.append(overlap.cpu().numpy())
+                    finds.append(found.cpu().numpy())
         steer, speed = np.concatenate(errors).mean(0)
         summary = f"ошибка руля {steer * 100:.1f}%, скорости {speed * SPEED_SCALE:.1f} м/с"
         good, asked = np.sum(choices, 0)
@@ -371,6 +464,8 @@ def main():
             score = 100 * both / np.maximum(either, 1)
             names = ("дорога", "разметка", "машины", "люди", "места", "красный", "жёлтый", "зелёный")
             summary += ", зрение: " + ", ".join(f"{n} {s:.0f}%" for n, s in zip(names, score))
+        for n, (true, named, caught, real, miss, count) in zip(("машин", "людей"), np.sum(finds, 0) if finds else ()):
+            summary += f"; {n} найдено {100 * caught / max(real, 1):.0f}%, лишних {100 * (1 - true / max(named, 1)):.0f}%, промах {miss / max(count, 1):.2f} м"
         report(f"Эпоха {epoch + 1} из {args.epochs}: {summary}", (epoch + 1) / args.epochs)
 
     if args.out == parser.get_default("out"):

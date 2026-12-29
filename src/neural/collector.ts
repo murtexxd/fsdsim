@@ -9,12 +9,14 @@ import type { TrafficOptions } from '../traffic/types.ts';
 import { generateCity, type City } from '../world/city.ts';
 import type { NeuralDriver } from './neuralDriver.ts';
 import { ParkingAssist } from '../parking/parkingAssist.ts';
-import { placeAnywhere } from './snapshots.ts';
+import { placeAnywhere, sendPeopleOnRoad } from './snapshots.ts';
 import { addSample, createWriter } from './sample.ts';
 
 const TRIPS_PER_CITY = 4;
-/** Строк в одном файле: около 130 МБ. */
-const ROWS_PER_FILE = 2000;
+/** Строк в одном файле: около 165 МБ. */
+const ROWS_PER_FILE = 1000;
+/** На отдельных снимках машин и людей больше обычного: каждый кадр учит зрение сразу на многих. */
+const CROWD = { cars: 1.6, pedestrians: 2 };
 /** Стоя на светофоре, машина видит одно и то же, поэтому такие кадры почти все пропускаем. */
 const KEEP_STANDING = 0.2;
 /** В каждой такой по счёту поездке автопилот по дороге паркуется: сеть учится видеть места вблизи и под углом. */
@@ -78,19 +80,23 @@ export async function collect(
   };
 
   // Сначала отдельные снимки: они учат только зрение.
+  const crowd = { ...options.traffic, cars: Math.round(options.traffic.cars * CROWD.cars), pedestrians: Math.round(options.traffic.pedestrians * CROWD.pedestrians) };
   let sim: Simulation | null = null;
   const start = { x: 0, y: 0 };
   for (let i = 0; total < shots && !signal.aborted; i++) {
     const seed = options.seed * 10_007 + i;
-    if (!sim || i % SHOTS_PER_CITY === 0) sim = new Simulation(generateCity({ seed: COLLECT_CITY + seed, highway: highwayCity(seed), curves: curved(seed) }), { traffic: options.traffic });
+    if (!sim || i % SHOTS_PER_CITY === 0) sim = new Simulation(generateCity({ seed: COLLECT_CITY + seed, highway: highwayCity(seed), curves: curved(seed) }), { traffic: crowd });
     if (i % SHOTS_PER_SCENE === 0) {
       sim.reset(seed, onlyHighway || (i / SHOTS_PER_SCENE) % 3 === 0);
       start.x = sim.vehicle.x;
       start.y = sim.vehicle.y;
     }
     // У каждого снимка свой номер поездки, поэтому прошлым кадром для него служит он сам.
-    if (placeAnywhere(sim, new Rng(seed), start.x, start.y)) {
+    const rng = new Rng(seed);
+    if (placeAnywhere(sim, rng, start.x, start.y)) {
+      const putBack = sendPeopleOnRoad(sim, rng);
       addSample(writer, sim, scene.captureSensors(sim), { steer: 0, throttle: 0 }, pilot.plan, -1 - i, true);
+      putBack();
       total++;
       await keepSmall();
     }

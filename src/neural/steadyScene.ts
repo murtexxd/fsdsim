@@ -1,7 +1,9 @@
 import { clamp, lerp, wrapAngle } from '../core/math.ts';
 import type { Pose } from '../core/vehicle.ts';
 import { VIEW } from '../sensors/viewGrid.ts';
+import { MotionFilter, type Trust } from './motionFilter.ts';
 import type { Thought } from './neuralDriver.ts';
+import type { SeenObject } from './objects.ts';
 import { PathGuess, type PathPoint } from './pathGuess.ts';
 import { readScene, type Blob, type SeenLight } from './perception.ts';
 import type { SeenSlot } from './slotFinder.ts';
@@ -20,23 +22,30 @@ const LIGHT_COLORS = ['red', 'yellow', 'green'] as const;
 export type Kind = 'cars' | 'people' | 'slots' | 'lights';
 
 interface Rules {
-  /** Дальше этого от ожидаемого места это уже другой предмет, м. */
+  /** Обычная ошибка места на этом расстоянии, м, и подвижность предмета. */
+  trust(distance: number): Trust;
+  /** Во сколько обычных ошибок может быть промах, чтобы это был ещё тот же предмет, и предел в метрах. */
   gate: number;
-  /** Насколько верить новому месту и новой скорости, от 0 до 1. */
-  place: number;
-  speed: number;
-  /** Сколько ответов подряд предмет может не находиться, прежде чем начнёт таять. */
-  patience: number;
+  reach: number;
+  /** Сколько ответов подряд предмет может не находиться, прежде чем начнёт таять: новый и давно знакомый. */
+  patience: [number, number];
   /** Как заметен предмет, пока его видели один раз: чаще всего это случайная вспышка. */
   first: number;
 }
 
+/** Скольких ответов хватает, чтобы считать предмет давно знакомым. */
+const KNOWN = 8;
+/** Обычная ошибка скорости, которую называет сама сеть, м/с. */
+const SPEED_ERROR = { cars: 4, people: 0.8 };
+/** Ответы подряд ошибаются в одну сторону, поэтому скорость новой машины берём у сети, а дальше верим в основном её перемещению. */
+const REPEAT = 4;
+
 const RULES: Record<Kind, Rules> = {
-  cars: { gate: 3.5, place: 0.45, speed: 0.15, patience: 3, first: 0.3 },
+  cars: { trust: (d) => ({ along: 0.35 + (d / 35) ** 2, across: 0.25 + d / 150, agility: 3 }), gate: 3.6, reach: 6, patience: [2, 4], first: 0.15 },
   // Человека показываем сразу: пропустить его хуже, чем показать лишнего.
-  people: { gate: 1.8, place: 0.45, speed: 0.12, patience: 3, first: 1 },
-  slots: { gate: 1.6, place: 0.3, speed: 0, patience: 4, first: 0.3 },
-  lights: { gate: 2.5, place: 0.3, speed: 0, patience: 4, first: 1 },
+  people: { trust: (d) => ({ along: 0.3 + (d / 26) ** 2, across: 0.2 + d / 100, agility: 1 }), gate: 3.6, reach: 3, patience: [3, 5], first: 1 },
+  slots: { trust: () => ({ along: 0.5, across: 0.4, agility: 0 }), gate: 3.6, reach: 1.6, patience: [4, 4], first: 0.3 },
+  lights: { trust: () => ({ along: 0.8, across: 0.6, agility: 0 }), gate: 3.6, reach: 2.5, patience: [4, 4], first: 1 },
 };
 
 /** Предмет, за которым экран следит от ответа к ответу. Поля Blob: где он сейчас относительно машины. */
@@ -49,11 +58,8 @@ export interface Track extends Blob {
   /** Последний необработанный ответ сети про этот предмет. */
   seen: Blob;
   thought: Thought;
-  /** Место и скорость в городе, м и м/с. */
-  x: number;
-  y: number;
-  vx: number;
-  vy: number;
+  /** Место и скорость в городе. */
+  motion: MotionFilter;
   /** Недоигранная поправка: её мы показываем не рывком, а постепенно. */
   shiftX: number;
   shiftY: number;
@@ -135,7 +141,7 @@ export class SteadyScene {
     const ease = soft ? Math.max(dt, passed) : Infinity;
     this.sinceAnswer += dt;
     this.groundBlend = soft ? Math.min(this.groundBlend + dt / this.gap, 1) : 1;
-    if (soft) for (const kind of Object.keys(RULES) as Kind[]) for (const t of this.things[kind]) advance(t, Math.max(passed, 0));
+    if (soft) for (const kind of Object.keys(RULES) as Kind[]) for (const t of this.things[kind]) advance(t, Math.max(passed, 0), RULES[kind].trust(0).agility);
     if (fresh) this.take(thought, thought.view);
     for (const kind of Object.keys(RULES) as Kind[]) this.settle(kind, ease);
     this.path.move(ease);
@@ -152,7 +158,7 @@ export class SteadyScene {
     Object.assign(this.groundPose, thought.pose);
     this.groundBlend = this.soft && !first ? 0 : 1;
 
-    const scene = readScene(view);
+    const scene = readScene(view, thought.objects);
     for (const kind of Object.keys(RULES) as Kind[]) {
       if (!this.soft) this.things[kind].length = 0;
       this.match(kind, scene[kind], thought);
@@ -162,44 +168,53 @@ export class SteadyScene {
     this.thought = thought;
   }
 
-  /** Находит, какой предмет из ответа какому прежнему соответствует: сначала самые близкие пары. */
+  /** Находит, какой предмет из ответа какому прежнему соответствует: сначала самые похожие пары. */
   private match(kind: Kind, seen: readonly Blob[], thought: Thought): void {
     const { pose, at } = thought;
-    const { gate, place, speed } = RULES[kind];
+    const { trust, gate, reach } = RULES[kind];
     const list = this.things[kind];
     const lag = Math.max(this.time - at, 0);
-    const spots = seen.map((b) => toWorld(b, pose));
-    const pairs: { t: Track; i: number; dist: number }[] = [];
-    for (const t of list) {
+    const spots = seen.map((b) => ({
+      ...toWorld(b, pose),
+      bearing: Math.atan2(b.right, b.forward) + pose.heading,
+      trust: trust(Math.hypot(b.forward, b.right)),
+      speed: speedOf(b, pose),
+    }));
+    /** Где предмет должен быть сейчас, если тогда он был здесь. */
+    const now = (t: Track, i: number) => {
       const k = drift(t) * lag;
-      spots.forEach((p, i) => {
-        const dist = Math.hypot(p.x - t.x + t.vx * k, p.y - t.y + t.vy * k);
-        if (dist < gate) pairs.push({ t, i, dist });
+      return { x: spots[i].x + t.motion.vx * k, y: spots[i].y + t.motion.vy * k };
+    };
+    const pairs: { t: Track; i: number; odds: number }[] = [];
+    for (const t of list) {
+      spots.forEach((spot, i) => {
+        const p = now(t, i);
+        if (Math.hypot(p.x - t.motion.x, p.y - t.motion.y) > reach) return;
+        const odds = t.motion.surprise(p.x, p.y, spot.bearing, spot.trust);
+        if (odds < gate) pairs.push({ t, i, odds });
       });
     }
-    pairs.sort((a, b) => a.dist - b.dist);
+    pairs.sort((a, b) => a.odds - b.odds);
     const matched = new Set<Track>();
     const used = new Set<number>();
     for (const { t, i } of pairs) {
       if (matched.has(t) || used.has(i)) continue;
       matched.add(t);
       used.add(i);
-      const k = drift(t) * lag;
-      const dx = spots[i].x - t.x + t.vx * k;
-      const dy = spots[i].y - t.y + t.vy * k;
-      const between = Math.max(at - t.thought.at, 0.05);
-      // По двум первым ответам скорость видна сразу, потом она только уточняется.
-      const learn = (speed && t.hits === 1 ? 0.7 : speed) / between;
-      t.vx += dx * learn;
-      t.vy += dy * learn;
-      t.x += dx * place;
-      t.y += dy * place;
-      t.shiftX -= dx * place;
-      t.shiftY -= dy * place;
-      // У почти квадратного пятна направление случайное, поэтому его слушаем слабее.
+      const { bearing, trust: sure, speed } = spots[i];
+      const { motion } = t;
+      const { x, y } = motion;
+      const p = now(t, i);
+      motion.measure(p.x, p.y, bearing, sure);
+      if (speed && (kind === 'cars' || kind === 'people')) motion.measureSpeed(speed.x, speed.y, SPEED_ERROR[kind] * REPEAT);
+      if (sure.agility === 0) motion.vx = motion.vy = 0;
+      t.shiftX -= motion.x - x;
+      t.shiftY -= motion.y - y;
       const b = seen[i];
-      const trust = 0.5 * clamp((b.length / b.width - 1.1) / 0.7, 0, 1);
-      t.wantedTurn += halfTurn(b.angle + pose.heading - t.wantedTurn) * trust;
+      const turned = b.angle + pose.heading - t.wantedTurn;
+      // Пятно не знает, где у машины перёд, а у почти квадратного и направление случайное, поэтому его слушаем слабее.
+      if (speed) t.wantedTurn += wrapAngle(turned) * 0.3;
+      else t.wantedTurn += halfTurn(turned) * 0.5 * clamp((b.length / b.width - 1.1) / 0.7, 0, 1);
       t.seen = b;
       t.thought = thought;
       t.hits++;
@@ -208,40 +223,45 @@ export class SteadyScene {
     for (const t of list) if (!matched.has(t)) t.missed++;
     seen.forEach((b, i) => {
       if (used.has(i)) return;
+      const { x, y, trust: sure, speed } = spots[i];
       const turn = b.angle + pose.heading;
+      const motion = new MotionFilter(x, y, sure, sure.agility === 0 ? 0 : kind === 'cars' ? 12 : 1.5);
+      if (speed && (kind === 'cars' || kind === 'people')) motion.measureSpeed(speed.x, speed.y, SPEED_ERROR[kind]);
       list.push({
-        ...b, ...spots[i], seen: b, thought, turn, wantedTurn: turn, vx: 0, vy: 0, shiftX: 0, shiftY: 0,
+        ...b, motion, seen: b, thought, turn, wantedTurn: turn, shiftX: 0, shiftY: 0,
         alpha: 0, hits: 1, missed: 0, parallel: (b as SeenSlot).parallel ?? false, lamps: [...lampsOf(b)],
       });
     });
   }
 
   private settle(kind: Kind, dt: number): void {
-    const { patience, first } = RULES[kind];
+    const { patience: [fresh, known], first } = RULES[kind];
     const { pose, soft } = this;
     const list = this.things[kind];
     const cos = Math.cos(pose.heading);
     const sin = Math.sin(pose.heading);
     const quick = toward(dt, 0.12);
+    const calm = toward(dt, 0.25);
     const slow = toward(dt, 0.18);
     for (const t of list) {
-      t.shiftX *= 1 - quick;
-      t.shiftY *= 1 - quick;
-      t.turn += halfTurn(t.wantedTurn - t.turn) * slow;
+      t.shiftX *= 1 - calm;
+      t.shiftY *= 1 - calm;
+      t.turn += wrapAngle(t.wantedTurn - t.turn) * slow;
       t.length += (t.seen.length - t.length) * slow;
       t.width += (t.seen.width - t.width) * slow;
-      const dx = t.x + t.shiftX - pose.x;
-      const dy = t.y + t.shiftY - pose.y;
+      const dx = t.motion.x + t.shiftX - pose.x;
+      const dy = t.motion.y + t.shiftY - pose.y;
       t.forward = dx * cos + dy * sin;
       t.right = dy * cos - dx * sin;
       t.angle = t.turn - pose.heading;
       if (kind === 'lights') lampsOf(t.seen).forEach((v, k) => (t.lamps[k] += (v - t.lamps[k]) * quick));
       if (kind === 'slots') t.parallel = (t.seen as SeenSlot).parallel;
       const inView = t.forward < VIEW.ahead && t.forward > VIEW.ahead - VIEW.rows * VIEW.cell && Math.abs(t.right) < VIEW.side;
+      const patience = t.hits < KNOWN ? fresh : known;
       const visible = t.missed < patience && inView ? (t.hits > 1 || !soft ? 1 : first) : 0;
       t.alpha += (visible - t.alpha) * (visible > t.alpha ? quick : slow);
     }
-    this.things[kind] = list.filter((t) => t.alpha > 0.02 || t.missed < patience);
+    this.things[kind] = list.filter((t) => t.alpha > 0.02 || t.missed < (t.hits < KNOWN ? fresh : known));
   }
 
   private settleReadings({ targetSpeed, speed, light, lane, left }: Thought, dt: number): void {
@@ -312,16 +332,28 @@ export function toward(dt: number, seconds: number): number {
   return 1 - Math.exp(-dt / seconds);
 }
 
-function advance(t: Track, dt: number): void {
-  const k = drift(t) * dt;
-  t.x += t.vx * k;
-  t.y += t.vy * k;
+function advance(t: Track, dt: number, agility: number): void {
+  const { motion } = t;
+  const { x, y } = motion;
+  motion.advance(dt, agility);
+  const k = drift(t);
+  motion.x = lerp(x, motion.x, k);
+  motion.y = lerp(y, motion.y, k);
 }
 
 /** Медленное движение неотличимо от дрожания ответа, поэтому стоящие машины не двигаем. */
-function drift({ vx, vy }: Track): number {
-  const t = clamp((Math.hypot(vx, vy) - 0.5) / 1.2, 0, 1);
+function drift({ motion: { vx, vy } }: Track): number {
+  const t = clamp((Math.hypot(vx, vy) - 0.3) / 0.9, 0, 1);
   return t * t * (3 - 2 * t);
+}
+
+/** Скорость предмета в городе, если сеть её назвала. */
+function speedOf(b: Blob, { heading }: Pose): { x: number; y: number } | null {
+  const { speedForward, speedRight } = b as Partial<SeenObject>;
+  if (speedForward === undefined || speedRight === undefined) return null;
+  const cos = Math.cos(heading);
+  const sin = Math.sin(heading);
+  return { x: speedForward * cos - speedRight * sin, y: speedForward * sin + speedRight * cos };
 }
 
 /** У пятна нет переда и зада, поэтому поворот считается по кратчайшей стороне в пределах четверти оборота. */

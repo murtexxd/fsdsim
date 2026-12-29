@@ -1,5 +1,6 @@
 import { clamp } from '../core/math.ts';
 import { VIEW } from '../sensors/viewGrid.ts';
+import { readObjects } from './objects.ts';
 import { findSlots, type SeenSlot } from './slotFinder.ts';
 
 /** Порядок слоёв в ответе сети; совпадает с битами LAYER. */
@@ -30,10 +31,11 @@ export interface Scene {
 }
 
 /** Превращает вероятности из ответа сети в список предметов. Ничего, кроме ответа сети, не использует. */
-export function readScene(view: Float32Array): Scene {
+export function readScene(view: Float32Array, objects: Float32Array | null = null): Scene {
   const scene: Scene = {
-    cars: findBlobs(view, CHANNEL.car, 0.5, 6),
-    people: findBlobs(view, CHANNEL.person, 0.5, 2),
+    // Модель, обученная до появления выхода objects, показывает машины и людей только пятнами.
+    cars: objects ? readObjects(objects, 'cars') : findBlobs(view, CHANNEL.car, 0.5, 6),
+    people: objects ? readObjects(objects, 'people') : findBlobs(view, CHANNEL.person, 0.5, 2),
     slots: [],
     lights: [],
   };

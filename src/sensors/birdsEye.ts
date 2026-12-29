@@ -1,9 +1,9 @@
 import type { Simulation } from '../core/simulation.ts';
-import type { Vehicle } from '../core/vehicle.ts';
+import { DEFAULT_VEHICLE, type Vehicle } from '../core/vehicle.ts';
 import { centerDashes, crosswalkStripes, stopLines, type Mark } from '../world/markings.ts';
-import { PARKED } from '../world/parking.ts';
 import { DIR_X, DIR_Y } from '../world/roadNetwork.ts';
 import type { City } from '../world/city.ts';
+import { CAR_FIELDS, listObjects, PERSON_FIELDS } from './objects.ts';
 import { LAYER, VIEW } from './viewGrid.ts';
 
 const marksByCity = new WeakMap<City, Map<number, Mark[]>>();
@@ -12,7 +12,7 @@ const marksByCity = new WeakMap<City, Map<number, Mark[]>>();
  * Правильный вид сверху вокруг машины: по нему сеть учится понимать камеры.
  * Это ответ для обучения. На вход сети и на экран он не попадает.
  */
-export function drawTruth(sim: Simulation, out: Uint8Array): void {
+export function drawTruth(sim: Simulation, out: Uint8Array, { cars, people } = listObjects(sim)): void {
   const { city, traffic, vehicle: me } = sim;
   const cos = Math.cos(me.heading);
   const sin = Math.sin(me.heading);
@@ -55,16 +55,16 @@ export function drawTruth(sim: Simulation, out: Uint8Array): void {
       for (let b = -width / 2; b <= width / 2; b += 0.3) put(x + vc * a - vs * b, y + vs * a + vc * b, layer);
     }
   };
-  for (const { vehicle: v } of traffic.cars) {
-    if (visible(sim, v.x, v.y)) fill(v.x, v.y, v.heading, v.params.length, v.params.width, LAYER.car);
+  for (let i = 0; i < cars.length; i += CAR_FIELDS) {
+    const [f, s, heading, , , hidden] = cars.subarray(i, i + CAR_FIELDS);
+    if (hidden === 0) fill(me.x + cos * f - sin * s, me.y + sin * f + cos * s, me.heading + heading, DEFAULT_VEHICLE.length, DEFAULT_VEHICLE.width, LAYER.car);
   }
   for (const bay of city.parking.near(me.x, me.y, VIEW.ahead)) {
     for (const { kind, x, y, dir, car } of bay.slots) {
-      if (!visible(sim, x, y)) continue;
+      if (car || !visible(sim, x, y)) continue;
       const heading = (dir * Math.PI) / 2;
-      if (car) fill(car.x, car.y, heading, PARKED.length, PARKED.width, LAYER.car);
       // Свободное место закрашено не до линий, чтобы соседние места не слиплись.
-      else fill(x, y, heading, kind === 'parallel' ? 5 : 4.2, 1.7, LAYER.slot);
+      fill(x, y, heading, kind === 'parallel' ? 5 : 4.2, 1.7, LAYER.slot);
     }
   }
   for (const node of city.signals.near(me.x, me.y, VIEW.ahead)) {
@@ -77,10 +77,11 @@ export function drawTruth(sim: Simulation, out: Uint8Array): void {
       for (const a of [-0.5, 0, 0.5]) for (const b of [-0.5, 0, 0.5]) put(h.x + a, h.y + b, layer);
     }
   }
-  for (const p of traffic.pedestrians) {
-    if (!visible(sim, p.x, p.y, city.grid)) continue;
+  for (let i = 0; i < people.length; i += PERSON_FIELDS) {
+    const [f, s, , , hidden] = people.subarray(i, i + PERSON_FIELDS);
+    if (hidden !== 0) continue;
     // Человек уже одной клетки, поэтому отмечаем его чуть шире.
-    for (const a of [-0.4, 0, 0.4]) for (const b of [-0.4, 0, 0.4]) put(p.x + a, p.y + b, LAYER.person);
+    for (const a of [-0.4, 0, 0.4]) for (const b of [-0.4, 0, 0.4]) put(me.x + cos * f - sin * s + a, me.y + sin * f + cos * s + b, LAYER.person);
   }
 }
 
@@ -91,12 +92,12 @@ export function lightAhead(sim: Simulation): number {
   return { red: 1, yellow: 2, green: 3 }[sim.city.signals.light(junction.node, junction.dir, sim.traffic.time)];
 }
 
-/** Не требуем видеть то, что закрыто домом. Людей закрывают ещё и стоящие машины, поэтому для них сетка полная. */
-function visible({ vehicle: me, city }: Simulation, x: number, y: number, blockers = city.sight): boolean {
+/** Не требуем видеть то, что закрыто домом. */
+function visible({ vehicle: me, city }: Simulation, x: number, y: number): boolean {
   const dist = Math.hypot(x - me.x, y - me.y);
   if (dist > VIEW.ahead + 5) return false;
   if (dist < 1) return true;
-  return blockers.raycast(me.x, me.y, (x - me.x) / dist, (y - me.y) / dist, dist) >= dist - 0.5;
+  return city.sight.raycast(me.x, me.y, (x - me.x) / dist, (y - me.y) / dist, dist) >= dist - 0.5;
 }
 
 function marksNear(city: City, me: Vehicle): Mark[] {

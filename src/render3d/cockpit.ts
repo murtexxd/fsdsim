@@ -91,9 +91,9 @@ export class Cockpit {
       group.lookAt(DRIVER_EYE);
       root.add(group);
     };
-    mirror(0.36, 1.635, 0, 0.27, 0.08, 0, 1);
-    mirror(0.62, 1.1, -1.04, 0.24, 0.16, 0.58, 1);
-    mirror(0.62, 1.1, 1.04, 0.24, 0.16, 0, 0.42);
+    mirror(0.36, 1.635, 0, 0.27, 0.08, 0.1, 0.9);
+    mirror(0.62, 1.1, -1.04, 0.24, 0.16, 0.6, 0.96);
+    mirror(0.62, 1.1, 1.04, 0.24, 0.16, 0.04, 0.4);
 
     root.traverse((o) => o.layers.set(COCKPIT_LAYER));
   }

@@ -57,7 +57,7 @@ export const visionPanel: Panel = ({ settings, session }) => {
       const thought = eyes?.thought ?? null;
       if (!thought || thought === shown) return; // сеть отвечает 10 раз в секунду
       shown = thought;
-      const scene = thought.view && readScene(thought.view);
+      const scene = thought.view && readScene(thought.view, thought.objects);
       READINGS.forEach(({ value }, i) => setText(values[i], value(thought, scene)));
     },
   };

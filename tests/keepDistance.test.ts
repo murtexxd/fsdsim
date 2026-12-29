@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { throttleFor } from '../src/control/controller.ts';
 import { DEFAULT_VEHICLE, Vehicle } from '../src/core/vehicle.ts';
-import { KeepDistance, yieldToPeople } from '../src/neural/keepDistance.ts';
+import { KeepDistance, yieldToCars, yieldToPeople } from '../src/neural/keepDistance.ts';
 
 /** Едем за машиной; место приходит с шагом в клетку, как у сети, и иногда пропадает. Возвращает наименьший просвет и скорость в конце. */
 function follow(start: number, from: number, leadSpeed: number, right = 1.5) {
@@ -47,4 +47,14 @@ test('страховка: останавливается перед челове
   assert.ok(yieldToPeople(person(9, 0), 8, 0) < 7);
   assert.equal(yieldToPeople(person(9, 3.5), 8, 0), Infinity);
   assert.equal(yieldToPeople(person(-5, 0), 8, 0), Infinity);
+});
+
+test('страховка: пропускает машину, которая едет наперерез, и не ждёт ту, что уже проехала', () => {
+  const car = (forward: number, right: number, speedRight: number, angle = Math.PI / 2) =>
+    ({ forward, right, angle, length: 4.2, width: 1.8, score: 1, speedForward: 0, speedRight }) as never;
+  assert.equal(yieldToCars([car(6, -8, 5)], 0, 0), 0);
+  assert.equal(yieldToCars([car(6, 6, 5)], 3, 0), Infinity);
+  // Стоящая поперёк машина и встречная на своей полосе не мешают.
+  assert.equal(yieldToCars([car(6, -5, 0)], 3, 0), Infinity);
+  assert.equal(yieldToCars([car(12, -4, 0, Math.PI)], 8, 0), Infinity);
 });
