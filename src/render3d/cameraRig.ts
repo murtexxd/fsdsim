@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import type { FrameSpec } from '../env/dataset.ts';
+import { SENSOR_LAYER } from './surface.ts';
 
 export const CAMERA_IDS = ['front', 'rear', 'left', 'right'] as const;
 export type CameraId = (typeof CAMERA_IDS)[number];
@@ -57,6 +58,7 @@ export class CameraRig {
       camera.position.set(...pos);
       // Камера three.js смотрит вдоль -z, а машина едет вдоль +x.
       camera.rotation.set(-THREE.MathUtils.degToRad(pitch), -THREE.MathUtils.degToRad(90 + yaw), 0, 'YXZ');
+      camera.layers.enable(SENSOR_LAYER);
       car.add(camera);
       this.cameras[id] = camera;
       this.targets[id] = target(VIEW.width, VIEW.height);
@@ -73,15 +75,35 @@ export class CameraRig {
 
   /** Снимает все камеры для нейросети: RGB, строки сверху вниз, кадры подряд как в SENSOR_FRAMES. */
   captureSensors(renderer: THREE.WebGLRenderer, scene: THREE.Scene): Uint8Array {
-    // Сначала рисуем всё, потом читаем: так видеокарту приходится ждать один раз, а не четыре.
+    this.shoot(renderer, scene);
+    for (const { target: t, rgba, width, height } of this.sensors) renderer.readRenderTargetPixels(t, 0, 0, width, height, rgba);
+    return this.pack();
+  }
+
+  /** То же самое, но кадры забираются, когда видеокарта их дорисует: страница её не ждёт и не подтормаживает. */
+  async captureSensorsSoon(renderer: THREE.WebGLRenderer, scene: THREE.Scene): Promise<Uint8Array> {
+    this.shoot(renderer, scene);
+    // У каждой съёмки свои буферы: следующая может начаться раньше, чем дочитается эта.
+    const frames = this.sensors.map(({ width, height }) => new Uint8Array(width * height * 4));
+    await Promise.all(this.sensors.map(({ target: t, width, height }, i) => renderer.readRenderTargetPixelsAsync(t, 0, 0, width, height, frames[i])));
+    return this.pack(frames);
+  }
+
+  /** Сначала рисуем всё, потом читаем: так видеокарту приходится ждать один раз, а не четыре. */
+  private shoot(renderer: THREE.WebGLRenderer, scene: THREE.Scene): void {
     for (const s of this.sensors) {
       renderer.setRenderTarget(s.target);
       renderer.render(scene, this.cameras[s.name]);
     }
+    renderer.setRenderTarget(null);
+  }
+
+  /** Из RGBA снизу вверх, как отдаёт видеокарта, в RGB сверху вниз. */
+  private pack(frames = this.sensors.map((s) => s.rgba)): Uint8Array {
     const rgb = new Uint8Array(SENSOR_BYTES);
     let to = 0;
-    for (const { target: t, rgba, width, height } of this.sensors) {
-      renderer.readRenderTargetPixels(t, 0, 0, width, height, rgba);
+    for (const [i, { width, height }] of this.sensors.entries()) {
+      const rgba = frames[i];
       for (let y = height - 1; y >= 0; y--) {
         for (let from = y * width * 4; from < (y + 1) * width * 4; from += 4) {
           rgb[to++] = rgba[from];
@@ -90,7 +112,6 @@ export class CameraRig {
         }
       }
     }
-    renderer.setRenderTarget(null);
     return rgb;
   }
 }

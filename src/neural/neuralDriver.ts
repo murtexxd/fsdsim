@@ -83,16 +83,26 @@ export class NeuralDriver {
     return this.left;
   }
 
-  /** frames: результат SceneView.captureSensors в тот же момент. */
-  decide(sim: Simulation, frames: Uint8Array): Promise<Action> {
+  /** shot: кадры, снятые SceneView в тот же момент; сами байты могут прийти позже. Всё остальное запоминается сразу. */
+  async decide(sim: Simulation, shot: Uint8Array | Promise<Uint8Array>): Promise<Action> {
     sim.navigator.inputs(sim.gps, this.nav);
     const speed = sim.gps.speed;
-    const frontBefore = this.remember(sim, frames);
+    const fresh = this.startsAnew(sim);
     const { aggression, violations } = this.profile === 'rules' ? this.style : CALM;
     const inputs: Inputs = {
       nav: { data: this.nav.slice(), dims: [1, this.nav.length] },
       style: { data: Float32Array.of(aggression, violations, +this.left), dims: [1, 3] },
     };
+    const pose = sim.vehicle.copyPose({ x: 0, y: 0, heading: 0, steer: 0 });
+    // Изгибов улиц сеть при обучении не видела, поэтому о них предупреждает навигатор.
+    const bend = this.profile === 'rules' ? sim.navigator.bendSpeed(aggression) : Infinity;
+    // Перед съездом полосу задаёт маршрут, в остальное время решает сеть.
+    const free = this.profile === 'rules' && sim.navigator.onHighway && sim.navigator.exitDistance() > exitPrepare(aggression) + 40;
+    const actual = sim.vehicle.speed;
+    const now = sim.steps * DT;
+
+    const frames = await shot;
+    const frontBefore = this.remember(frames, fresh);
     let offset = 0;
     for (const { name, width, height } of SENSOR_FRAMES) {
       const size = width * height * 3;
@@ -101,12 +111,7 @@ export class NeuralDriver {
     }
     const { width, height } = SENSOR_FRAMES[0];
     inputs.front_before = { data: frontBefore, dims: [1, height, width, 3] };
-    const pose = sim.vehicle.copyPose({ x: 0, y: 0, heading: 0, steer: 0 });
-    // Изгибов улиц сеть при обучении не видела, поэтому о них предупреждает навигатор.
-    const bend = this.profile === 'rules' ? sim.navigator.bendSpeed(aggression) : Infinity;
-    // Перед съездом полосу задаёт маршрут, в остальное время решает сеть.
-    const free = this.profile === 'rules' && sim.navigator.onHighway && sim.navigator.exitDistance() > exitPrepare(aggression) + 40;
-    return this.run(inputs, bend, speed, pose, sim.vehicle.speed, sim.steps * DT, free, aggression);
+    return this.run(inputs, bend, speed, pose, actual, now, free, aggression);
   }
 
   private async run(inputs: Inputs, bend: number, speed: number, pose: Pose, actual: number, now: number, free: boolean, aggression: number): Promise<Action> {
@@ -157,11 +162,11 @@ export class NeuralDriver {
     this.lastChange = now;
   }
 
-  /** Запоминает кадр и возвращает тот, что был FRAME_GAP решений назад (или самый старый). После сброса или паузы история начинается заново. */
-  private remember(sim: Simulation, frames: Uint8Array): Uint8Array {
+  /** После сброса или паузы всё, что сеть помнила о дороге, забывается. true, если так и случилось. */
+  private startsAnew(sim: Simulation): boolean {
     const passed = sim.steps - this.lastStep;
-    if (sim !== this.lastSim || passed <= 0 || passed > DECISION_STEPS * 2) {
-      this.history = [];
+    const anew = sim !== this.lastSim || passed <= 0 || passed > DECISION_STEPS * 2;
+    if (anew) {
       this.distance.reset();
       this.left = false;
       this.guard = { limit: Infinity, at: -Infinity };
@@ -171,6 +176,12 @@ export class NeuralDriver {
     }
     this.lastSim = sim;
     this.lastStep = sim.steps;
+    return anew;
+  }
+
+  /** Запоминает кадр и возвращает тот, что был FRAME_GAP решений назад (или самый старый). */
+  private remember(frames: Uint8Array, anew: boolean): Uint8Array {
+    if (anew) this.history = [];
     this.history.push(frames.slice(0, FRONT_BYTES));
     if (this.history.length > FRAME_GAP + 1) this.history.shift();
     return this.history[0];

@@ -1,10 +1,11 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { Rng } from '../core/math.ts';
 import { BUILDINGS, CARS, COLORS, pick, TREES } from '../render/palette.ts';
 import type { City, Obstacle } from '../world/city.ts';
 import { HIGHWAY } from '../world/highway.ts';
-import { PARKED } from '../world/parking.ts';
 import { ROAD } from '../world/roadNetwork.ts';
+import { BODIES, bodyFor, carShape, glassMaterial, paintMaterial, wheelSet } from './carShape.ts';
 import { instanced } from './cityMesh.ts';
 import { Model } from './model.ts';
 import type { Nearby } from './nearby.ts';
@@ -30,9 +31,9 @@ interface Spot {
  */
 export function addDetails(near: Nearby, city: City): void {
   const rng = new Rng(city.options.seed ^ 0x5eed);
-  const put = <T>(range: number, geometry: THREE.BufferGeometry, items: T[], place: (item: T, m: THREE.Matrix4, c: THREE.Color) => void, material?: THREE.Material) => {
+  const put = <T>(range: number, geometry: THREE.BufferGeometry, items: T[], place: (item: T, m: THREE.Matrix4, c: THREE.Color) => void, material?: THREE.Material, shadow = false) => {
     const group = new THREE.Group();
-    instanced(group, geometry, material ?? new THREE.MeshLambertMaterial({ vertexColors: true }), items, place, false, CHUNK);
+    instanced(group, geometry, material ?? new THREE.MeshLambertMaterial({ vertexColors: true }), items, place, shadow, CHUNK);
     for (const mesh of [...group.children] as THREE.InstancedMesh[]) {
       mesh.layers.set(DETAIL_LAYER);
       near.add(mesh, range);
@@ -50,20 +51,21 @@ export function addDetails(near: Nearby, city: City): void {
     .box(STEEL, 1.7, 0.07, 0.07, 0.8, 6.2, 0, [0, 0, 0.06])
     .box('#3f464b', 0.7, 0.1, 0.24, 1.75, 6.27, 0)
     .box('#fff3cf', 0.55, 0.03, 0.18, 1.75, 6.21, 0);
-  put(230, lamp.build(), lamps, stand);
+  put(230, lamp.build(), lamps, stand, undefined, true);
   const bench = new Model();
   for (const x of [-0.18, 0, 0.18]) bench.box('#9a6a3f', 0.14, 0.05, 1.7, x, 0.62, 0);
   for (const y of [0.84, 1.02]) bench.box('#9a6a3f', 0.05, 0.13, 1.7, -0.3, y, 0, [0, 0, 0.15]);
   for (const z of [-0.65, 0.65]) bench.box('#3a4045', 0.5, 0.45, 0.06, -0.03, 0.38, z);
-  put(110, bench.build(), benches, stand);
+  put(110, bench.build(), benches, stand, undefined, true);
   put(110, new Model().add(new THREE.CylinderGeometry(0.24, 0.2, 0.75, 8), '#4a6a55', 0, 0.53, 0).add(new THREE.CylinderGeometry(0.27, 0.27, 0.08, 8), '#33403a', 0, 0.92, 0).build(), bins, stand);
 
   addGreenery(put, city, rng);
-  addParkedTrim(put, city);
+  addParkedCars(put, city);
+  addStreetThings(put, city, streetSpots(city, new Rng(city.options.seed ^ 0xb05)), stand);
   addHighwayDetails(put, city, stand);
 }
 
-type Put = <T>(range: number, geometry: THREE.BufferGeometry, items: T[], place: (item: T, m: THREE.Matrix4, c: THREE.Color) => void, material?: THREE.Material) => void;
+type Put = <T>(range: number, geometry: THREE.BufferGeometry, items: T[], place: (item: T, m: THREE.Matrix4, c: THREE.Color) => void, material?: THREE.Material, shadow?: boolean) => void;
 
 const plain = () => new THREE.MeshLambertMaterial();
 
@@ -83,6 +85,7 @@ function addHouses(put: Put, city: City, buildings: Obstacle[]): void {
   const { pitch } = city.options;
   const doors: Spot[] = [];
   const balconies: (Spot & { h: number })[] = [];
+  const fronts: Front[] = [];
   for (const o of buildings) {
     const x = (o.minX + o.maxX) / 2;
     const y = (o.minY + o.maxY) / 2;
@@ -98,6 +101,7 @@ function addHouses(put: Put, city: City, buildings: Obstacle[]): void {
     };
     doors.push(wall(0));
     const width = dir % 2 === 0 ? o.maxY - o.minY : o.maxX - o.minX;
+    fronts.push({ wall, half: width / 2, height: o.height, tint: o.tint, edge: (s) => (dir % 2 === 0 ? { x: dir === 0 ? o.maxX : o.minX, y: y + s * (width / 2 - 0.25), heading } : { x: x + s * (width / 2 - 0.25), y: dir === 1 ? o.maxY : o.minY, heading }) });
     if (o.tint < 0.45 || width < 8.5) continue;
     for (let floor = 1; 0.6 + (floor + 1) * FLOOR < o.height; floor++) {
       for (const column of [-1, 1]) balconies.push({ ...wall(column), h: 0.6 + floor * FLOOR + 0.5 });
@@ -113,7 +117,99 @@ function addHouses(put: Put, city: City, buildings: Obstacle[]): void {
   put(170, door.build(), doors, (s, m) => m.makeRotationY(-s.heading).setPosition(s.x, 0, s.y));
   const balcony = new Model().box('#b9b6ae', 0.95, 0.12, 2.1, 0.47, 0, 0).box('#7f8a91', 0.05, 0.85, 2.1, 0.92, 0.45, 0);
   for (const z of [-1.03, 1.03]) balcony.box('#7f8a91', 0.9, 0.85, 0.05, 0.47, 0.45, z);
-  put(210, balcony.build(), balconies, (s, m) => m.makeRotationY(-s.heading).setPosition(s.x, s.h, s.y));
+  put(210, balcony.build(), balconies, (s, m) => m.makeRotationY(-s.heading).setPosition(s.x, s.h, s.y), undefined, true);
+  addFacades(put, fronts, balconies);
+}
+
+/** Стена дома, которая смотрит на улицу. */
+interface Front {
+  /** Место на стене по номеру окна от середины. */
+  wall(column: number): Spot;
+  /** Угол дома: -1 или 1. */
+  edge(side: number): Spot;
+  half: number;
+  height: number;
+  tint: number;
+}
+
+const SHOPS = [
+  ['Кофе', '#6b4a35'],
+  ['Цветы', '#3f7a5a'],
+  ['Продукты', '#2f6fae'],
+  ['Аптека', '#2c8c68'],
+  ['Книги', '#8a3f3a'],
+] as const;
+
+/** Витрины с вывесками, водосточные трубы и кондиционеры. */
+function addFacades(put: Put, fronts: Front[], balconies: Spot[]): void {
+  const at = (s: Spot & { h?: number }, m: THREE.Matrix4) => void m.makeRotationY(-s.heading).setPosition(s.x, s.h ?? 0, s.y);
+  const shops = fronts.filter((f) => f.half > 4.4 && Math.floor(f.tint * 50) % 2 === 0).flatMap((f) => [-1, 1].map((c) => ({ ...f.wall(c), kind: Math.floor(f.tint * 1000 + c + 1) % SHOPS.length })));
+  const front = new Model()
+    .box('#d9d6cd', 0.1, 2.6, 2.4, 0.04, 1.55, 0)
+    .box('#2c3a44', 0.04, 1.75, 2.1, 0.1, 1.6, 0)
+    .box('#ffe3ad', 0.03, 0.5, 1.9, 0.115, 1.02, 0)
+    .box('#8b6a48', 0.16, 0.06, 2.0, 0.14, 0.76, 0)
+    .box('#d9d6cd', 0.05, 1.75, 0.06, 0.12, 1.6, 0);
+  put(170, front.build(), shops, at);
+  // Маркиза: наклонные полосы ткани.
+  const awning = new Model();
+  for (let i = 0; i < 8; i++) awning.box(i % 2 ? '#ffffff' : '#f4f1e8', 1.05, 0.04, 0.3, 0.58, 2.62, -1.05 + i * 0.3, [0, 0, -0.32]);
+  for (let i = 0; i < 8; i += 2) awning.box('#c8c4b8', 1.06, 0.045, 0.3, 0.58, 2.622, -1.05 + i * 0.3, [0, 0, -0.32]);
+  put(170, awning.build(), shops, (s, m, c) => {
+    at(s, m);
+    c.set(SHOPS[s.kind][1]).lerp(new THREE.Color('#ffffff'), 0.25);
+  }, undefined, true);
+  SHOPS.forEach(([name, color], kind) => {
+    const material = new THREE.MeshLambertMaterial({
+      map: picture(4.6, (c) => {
+        c.fillStyle = color;
+        c.fillRect(0, 0, 600, 128);
+        c.fillStyle = '#fff';
+        c.textAlign = 'center';
+        c.font = '700 84px system-ui, sans-serif';
+        c.fillText(name, 294, 94);
+      }),
+    });
+    put(170, new THREE.PlaneGeometry(2.3, 0.5).rotateY(Math.PI / 2).translate(0.13, 3.12, 0), shops.filter((s) => s.kind === kind), at, material);
+  });
+
+  const pipe = new Model().add(new THREE.CylinderGeometry(0.06, 0.06, 1, 7), '#8a9196', 0.09, 0.5, 0);
+  put(190, pipe.build(), fronts.flatMap((f) => [-1, 1].map((s) => ({ ...f.edge(s), height: f.height }))), (s, m) => {
+    m.makeRotationY(-s.heading).scale(new THREE.Vector3(1, s.height, 1)).setPosition(s.x, 0, s.y);
+  });
+  const taken = new Set(balconies.map((b) => `${b.x.toFixed(1)},${b.y.toFixed(1)}`));
+  const units = fronts.flatMap((f) => {
+    const out: (Spot & { h: number })[] = [];
+    for (let floor = 1; 0.6 + (floor + 1) * FLOOR < f.height; floor++) {
+      const column = ((Math.floor(f.tint * 100) + floor * 2) % 4) - 1.5;
+      const s = f.wall(column);
+      if (Math.abs(column) * WINDOW < f.half - 1.2 && (floor + Math.floor(f.tint * 40)) % 2 && !taken.has(`${s.x.toFixed(1)},${s.y.toFixed(1)}`)) out.push({ ...s, h: 0.6 + floor * FLOOR + 1.3 });
+    }
+    return out;
+  });
+  const unit = new Model().box('#d5d8d8', 0.36, 0.55, 0.78, 0.24, 0, 0).add(new THREE.CylinderGeometry(0.2, 0.2, 0.02, 12).rotateZ(Math.PI / 2), '#5c6468', 0.43, 0, -0.12).box('#5c6468', 0.3, 0.04, 0.6, 0.2, -0.3, 0);
+  put(150, unit.build(), units, at);
+}
+
+/** Остановки, гидранты и люки. */
+function addStreetThings(put: Put, city: City, { lamps, benches }: { lamps: Spot[]; benches: Spot[] }, stand: (s: Spot, m: THREE.Matrix4) => void): void {
+  const stop = new Model().box('#4b555c', 1.5, 0.08, 3.6, 0, 2.45, 0).box('#a9c0ca', 0.04, 1.7, 3.3, -0.62, 1.35, 0).box('#a9c0ca', 1.1, 1.7, 0.04, -0.05, 1.35, -1.7).box('#9a6a3f', 0.4, 0.06, 2.2, -0.35, 0.6, -0.3).box('#2f6fae', 0.1, 1.6, 0.9, 0, 1.3, 1.72, [0, Math.PI / 2, 0]);
+  for (const z of [-1.7, 1.7]) for (const x of [-0.62, 0.6]) stop.box('#3a4045', 0.08, 2.4, 0.08, x, 1.25, z);
+  const busy = streetSpots(city, new Rng(city.options.seed ^ 0x5eed)).benches; // скамейки уже стоят, остановка не должна их накрыть
+  const stops = benches.filter((s, i) => i % 5 === 0 && busy.every((b) => Math.hypot(b.x - s.x, b.y - s.y) > 4));
+  put(180, stop.build(), stops, stand, undefined, true);
+
+  const beside = (s: Spot, along: number, away: number): Spot => ({ x: s.x - Math.sin(s.heading) * along + Math.cos(s.heading) * away, y: s.y + Math.cos(s.heading) * along + Math.sin(s.heading) * away, heading: s.heading });
+  const hydrant = new Model()
+    .add(new THREE.CylinderGeometry(0.12, 0.14, 0.6, 10), '#c23b2e', 0, 0.45, 0)
+    .add(new THREE.SphereGeometry(0.13, 10, 6), '#c23b2e', 0, 0.77, 0)
+    .add(new THREE.CylinderGeometry(0.06, 0.06, 0.42, 8).rotateX(Math.PI / 2), '#a7aeb2', 0, 0.55, 0);
+  put(100, hydrant.build(), lamps.filter((_, i) => i % 3 === 0).map((s) => beside(s, 1.4, 0)), stand);
+
+  // Люк лежит на полосе напротив фонаря.
+  const cover = new Model().add(new THREE.CylinderGeometry(0.36, 0.36, 0.012, 20), '#3a3f43').add(new THREE.CylinderGeometry(0.3, 0.3, 0.014, 20), '#4a5055');
+  for (const k of [-0.16, 0, 0.16]) cover.box('#33383c', 0.46, 0.018, 0.05, 0, 0, k);
+  put(90, cover.build(), lamps.filter((_, i) => i % 2 === 0).map((s) => beside(s, 3.2, 2.6)), (s, m) => m.setPosition(s.x, 0.012, s.y));
 }
 
 /** Места вдоль улиц, где ничего не стоит: ни парковки, ни перекрёстка, ни перехода. */
@@ -155,17 +251,42 @@ function streetSpots(city: City, rng: Rng): { lamps: Spot[]; benches: Spot[]; bi
   return out;
 }
 
+/** Клубки листвы: середина и радиус каждого. Поверхность смята, а свет ложится мягко, будто на одну крону. */
+function foliage(balls: readonly (readonly [number, number, number, number])[]): THREE.BufferGeometry {
+  const g = mergeGeometries(balls.map(([x, y, z, r]) => new THREE.IcosahedronGeometry(r, 1).deleteAttribute('uv').translate(x, y, z)));
+  const at = g.getAttribute('position');
+  const normal = g.getAttribute('normal');
+  const colors = new Float32Array(at.count * 3);
+  const v = new THREE.Vector3();
+  const n = new THREE.Vector3();
+  let low = Infinity;
+  let high = -Infinity;
+  for (const [, y, , r] of balls) {
+    low = Math.min(low, y - r);
+    high = Math.max(high, y + r);
+  }
+  for (let i = 0; i < at.count; i++) {
+    v.fromBufferAttribute(at, i);
+    n.fromBufferAttribute(normal, i);
+    // Смещение зависит только от места, поэтому соседние грани не расходятся.
+    const bump = Math.sin(v.x * 11 + v.z * 7) * Math.sin(v.y * 13 + v.x * 5) * Math.sin(v.z * 12 - v.y * 4);
+    v.addScaledVector(n, bump * 0.12);
+    at.setXYZ(i, v.x, v.y, v.z);
+    const shade = 0.62 + (0.5 * (v.y - low)) / (high - low) + bump * 0.22;
+    colors.set([shade, shade, shade * 0.92], i * 3);
+  }
+  g.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  return g;
+}
+
 function addGreenery(put: Put, city: City, rng: Rng): void {
-  // Крона из одного шара выглядит бедно: добавляем сбоку ещё два поменьше.
+  // Крона из неровных клубков листвы: сверху светлее, снизу в тени.
   const trees = city.obstacles.filter((o) => o.kind === 'tree');
-  const crown = new Model()
-    .add(new THREE.IcosahedronGeometry(0.68, 1), '#ffffff', 0.5, 0.12, 0.3)
-    .add(new THREE.IcosahedronGeometry(0.6, 1), '#e2ead6', -0.45, -0.2, 0.45)
-    .add(new THREE.IcosahedronGeometry(0.55, 1), '#f3ffe2', -0.15, 0.5, -0.45);
-  put(260, crown.build(), trees, (o, m, c) => {
+  const crown = foliage([[0, 0.05, 0, 0.8], [0.52, 0.1, 0.3, 0.58], [-0.45, -0.12, 0.45, 0.55], [-0.2, 0.5, -0.4, 0.55], [0.3, -0.22, -0.55, 0.5], [0.12, 0.62, 0.25, 0.46], [-0.62, 0.12, -0.2, 0.46]]);
+  put(420, crown, trees, (o, m, c) => {
     m.makeRotationY(o.tint * 40).scale(new THREE.Vector3(o.height * 0.3, o.height * 0.33, o.height * 0.3)).setPosition((o.minX + o.maxX) / 2, o.height * 0.68, (o.minY + o.maxY) / 2);
     c.set(pick(TREES, o.tint));
-  });
+  }, undefined, true);
 
   const bushes: { x: number; y: number; size: number; tint: number }[] = [];
   const flowers: typeof bushes = [];
@@ -184,38 +305,34 @@ function addGreenery(put: Put, city: City, rng: Rng): void {
       (b.park && i % 3 === 0 ? flowers : bushes).push({ x, y, size: rng.range(0.45, 0.85), tint });
     }
   }
-  const bush = new Model().add(new THREE.IcosahedronGeometry(1, 1), '#ffffff', 0, 0.45, 0).add(new THREE.IcosahedronGeometry(0.7, 1), '#e6f0da', 0.8, 0.3, 0.3);
-  put(150, bush.build(), bushes, (b, m, c) => {
+  const bush = foliage([[0, 0.45, 0, 0.95], [0.8, 0.3, 0.3, 0.7], [-0.5, 0.25, 0.5, 0.6]]);
+  put(150, bush, bushes, (b, m, c) => {
     m.makeRotationY(b.tint * 30).scale(new THREE.Vector3(b.size, b.size, b.size)).setPosition(b.x, 0.1, b.y);
     c.set(pick(TREES, b.tint));
-  });
+  }, undefined, true);
   const bed = new Model().add(new THREE.CylinderGeometry(1.1, 1.2, 0.2, 10), '#6d5442', 0, 0.22, 0);
   const petals = ['#e4586a', '#f2c14b', '#f3f0f7', '#b06fd0'];
   for (let i = 0; i < 14; i++) bed.add(new THREE.OctahedronGeometry(0.16), petals[i % 4], Math.cos(i * 2.4) * Math.sqrt(i / 14), 0.45, Math.sin(i * 2.4) * Math.sqrt(i / 14));
   put(110, bed.build(), flowers, (b, m) => m.setPosition(b.x, 0, b.y));
 }
 
-/** Крыша, зеркала и диски: то, чего не хватает машине из коробок. Подходит всем, кроме нашей. */
-export function carTrim(): { roof: THREE.BufferGeometry; trim: THREE.BufferGeometry } {
-  const { length: L, width: W } = PARKED;
-  const roof = new THREE.BoxGeometry(L * 0.38, 0.05, W * 0.78).translate(-0.25, 1.35, 0);
-  const trim = new Model().box('#2a2e32', 0.12, 0.2, W + 0.02, L / 2, 0.42, 0).box('#2a2e32', 0.12, 0.2, W + 0.02, -L / 2, 0.42, 0).box('#e9ebec', 0.03, 0.12, 0.5, -L / 2 - 0.05, 0.62, 0);
-  for (const side of [-1, 1]) {
-    trim.box('#2a2e32', 0.12, 0.14, 0.2, 0.75, 0.98, side * (W / 2 + 0.06));
-    for (const x of [1.3, -1.3]) trim.add(new THREE.CylinderGeometry(0.19, 0.19, 0.03, 10), '#b9bfc4', x, 0.32, side * (W / 2 + 0.02), [Math.PI / 2, 0, 0]);
-  }
-  return { roof, trim: trim.build() };
-}
-
-function addParkedTrim(put: Put, city: City): void {
+/** Стоящие машины такие же, как в потоке. */
+function addParkedCars(put: Put, city: City): void {
   const cars = city.parking.bays.flatMap((b) => b?.slots ?? []).flatMap((s) => s.car ?? []);
-  const { roof, trim } = carTrim();
+  const wheels = wheelSet();
   const place = (car: (typeof cars)[number], m: THREE.Matrix4) => void m.makeRotationY((-car.dir * Math.PI) / 2).setPosition(car.x, 0, car.y);
-  put(130, trim, cars, place);
-  put(130, roof, cars, (car, m, c) => {
-    place(car, m);
-    c.set(pick(CARS, car.tint));
-  }, plain());
+  BODIES.forEach((kind, k) => {
+    const own = cars.filter((car) => bodyFor(car.tint) === k);
+    const { body, roof, glass, trim, mirrors, brake } = carShape(kind);
+    const painted = (car: (typeof cars)[number], m: THREE.Matrix4, c: THREE.Color) => {
+      place(car, m);
+      c.set(pick(CARS, car.tint));
+    };
+    put(260, mergeGeometries([body, roof]), own, painted, paintMaterial(), true);
+    put(260, glass, own, place, glassMaterial());
+    put(200, mergeGeometries([trim, mirrors, wheels]), own, place, undefined, true);
+    put(200, brake, own, place, new THREE.MeshLambertMaterial({ color: '#6b1512' }));
+  });
 }
 
 function addHighwayDetails(put: Put, city: City, stand: (s: Spot, m: THREE.Matrix4) => void): void {

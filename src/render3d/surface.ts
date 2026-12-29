@@ -2,10 +2,12 @@ import * as THREE from 'three';
 
 /** Слой с украшениями города. Датчики машины его не видят: сеть училась на простом мире и новых деталей испугалась бы. */
 export const DETAIL_LAYER = 3;
+/** Простые машины, люди и деревья, на которых училась сеть. Их видят только камеры машины, человеку вместо них показаны подробные. */
+export const SENSOR_LAYER = 4;
 /** 1, пока рисуется картинка для человека, и 0 для камер машины: тогда поверхности остаются одноцветными, как при обучении. */
 export const detail = { value: 0 };
 
-export type Surface = 'asphalt' | 'grass' | 'pavement' | 'facade';
+export type Surface = 'asphalt' | 'grass' | 'pavement' | 'marking' | 'facade';
 
 const NOISE = `
 uniform float uDetail;
@@ -28,7 +30,20 @@ const PAINT: Record<Exclude<Surface, 'facade'>, string> = {
     vec2 p = vSpot.xz;
     float px = max(fwidth(p.x), fwidth(p.y));
     float detail = 1.0 + (noise21(p * 0.22) - 0.5) * 0.16 + (noise21(p * 1.3) - 0.5) * 0.09 * (1.0 - smoothstep(0.2, 0.8, px));
-    detail += (hash21(floor(p * 16.0)) - 0.5) * 0.16 * (1.0 - smoothstep(0.02, 0.07, px));`,
+    detail += (hash21(floor(p * 16.0)) - 0.5) * 0.16 * (1.0 - smoothstep(0.02, 0.07, px));
+    // Заплатки и трещины.
+    vec2 patchCell = floor(p / vec2(7.0, 5.0));
+    vec2 inPatch = abs(fract(p / vec2(7.0, 5.0)) - 0.5);
+    float patched = step(0.9, hash21(patchCell + 3.7)) * step(inPatch.x, 0.3) * step(inPatch.y, 0.24);
+    detail *= 1.0 - 0.13 * patched;
+    float vein = abs(noise21(p * 0.55 + noise21(p * 2.3) * 0.35) - 0.5);
+    float cracked = smoothstep(0.68, 0.8, noise21(p * 0.09 + 11.0));
+    detail *= 1.0 - 0.26 * cracked * (1.0 - smoothstep(0.006, 0.012 + px * 0.6, vein)) * (1.0 - smoothstep(0.08, 0.3, px));`,
+  marking: `
+    vec2 p = vSpot.xz;
+    float px = max(fwidth(p.x), fwidth(p.y));
+    float worn = smoothstep(0.45, 0.85, noise21(p * 1.7) * 0.55 + noise21(p * 9.0) * 0.45);
+    float detail = 1.0 - 0.28 * worn * (1.0 - smoothstep(0.05, 0.3, px)) - 0.05 * noise21(p * 0.4);`,
   grass: `
     vec2 p = vSpot.xz;
     float px = max(fwidth(p.x), fwidth(p.y));
@@ -61,7 +76,35 @@ const WINDOWS = `
       if (r > 0.8) glass = mix(glass, vec3(0.62, 0.58, 0.5), 0.7);
       else if (r < 0.07) glass = vec3(0.85, 0.64, 0.33);
       float bar = (1.0 - smoothstep(0.012, 0.012 + aa.x, d.x)) * fade;
+      // В стекле отражается небо, сильнее под острым углом.
+      vec3 ray = normalize(vSpot - cameraPosition);
+      vec3 bounce = reflect(ray, normalize(vFacadeNormal));
+      float grazing = pow(1.0 - abs(dot(ray, normalize(vFacadeNormal))), 3.0);
+      vec3 mirrored = mix(vec3(0.62, 0.70, 0.75), vec3(0.42, 0.62, 0.80), clamp(bounce.y * 1.6, 0.0, 1.0));
+      if (bounce.y < 0.0) mirrored = vec3(0.30, 0.33, 0.34);
+      glass = mix(glass, mirrored, 0.16 + 0.5 * grazing);
+      // Тень от верхнего и бокового откоса: окно утоплено в стену.
+      float recess = max(smoothstep(0.66, 0.77, up), smoothstep(0.7, 0.77, fract(uvw.x)));
+      glass *= 1.0 - 0.45 * recess * fade;
       vec3 wall = diffuseColor.rgb * (0.94 + 0.12 * noise21(vec2(along, vSpot.y) * 0.35));
+      // Красноватые дома кирпичные, остальные оштукатурены и расшиты по этажам.
+      vec2 brick = vec2(along / 0.5, vSpot.y / 0.17);
+      brick.x += 0.5 * mod(floor(brick.y), 2.0);
+      vec2 seam = 0.5 - abs(fract(brick) - 0.5);
+      vec2 bpx = fwidth(vec2(along / 0.5, vSpot.y / 0.17)) + 0.001;
+      float near = 1.0 - smoothstep(0.25, 0.7, max(bpx.x, bpx.y));
+      if (diffuseColor.r > diffuseColor.b * 1.45) {
+        float mortar = 1.0 - smoothstep(0.05, 0.05 + bpx.y, seam.y) * smoothstep(0.02, 0.02 + bpx.x, seam.x);
+        wall *= 1.0 + ((hash21(floor(brick)) - 0.5) * 0.22 - 0.02) * near;
+        wall = mix(wall, wall * 1.22 + 0.03, mortar * near * 0.8);
+      } else {
+        wall *= 1.0 + (noise21(vec2(along, vSpot.y) * 7.0) - 0.5) * 0.08 * near;
+      }
+      // Потёки под окнами и грязь у земли.
+      wall *= 1.0 - 0.10 * smoothstep(0.5, 0.0, fract(uvw.y)) * noise21(vec2(along * 5.0, floor(uvw.y))) * fade;
+      wall *= 0.86 + 0.14 * smoothstep(0.0, 2.5, vSpot.y);
+      // Подоконник.
+      wall = mix(wall, vec3(0.80, 0.79, 0.76), (1.0 - smoothstep(0.33, 0.33 + aa.x, d.x)) * (1.0 - smoothstep(0.018, 0.018 + aa.y, abs(up - 0.195))) * fade * 0.85);
       wall *= 1.0 - 0.16 * (1.0 - smoothstep(0.02, 0.02 + aa.y, 0.5 - d.y)) * fade;
       wall = mix(wall, min(wall * 1.25 + 0.05, vec3(1.0)), rim.x * rim.y * fade);
       diffuseColor.rgb = mix(wall, mix(glass, vec3(0.75), bar * 0.7), mask * 0.92);

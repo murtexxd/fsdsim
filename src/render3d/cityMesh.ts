@@ -8,7 +8,7 @@ import { centerDashes, crosswalkStripes, parkingLines, stopLines, type Mark } fr
 import { BUILDINGS, CARS, COLORS, pick, TREES } from '../render/palette.ts';
 import { curvedLand, WALK } from '../world/outline.ts';
 import type { Nearby } from './nearby.ts';
-import { surface } from './surface.ts';
+import { SENSOR_LAYER, surface } from './surface.ts';
 
 const CURB = 0.15;
 /** Сторона участка, который отсекается целиком, м. */
@@ -67,6 +67,7 @@ export function instanced<T>(
   place: (item: T, matrix: THREE.Matrix4, color: THREE.Color) => void,
   castShadow = false,
   chunkSize = CHUNK,
+  layer = 0,
 ): void {
   const chunks = new Map<string, { matrix: THREE.Matrix4; color: THREE.Color }[]>();
   for (const item of items) {
@@ -86,6 +87,7 @@ export function instanced<T>(
     });
     mesh.receiveShadow = true;
     mesh.castShadow = castShadow;
+    mesh.layers.set(layer);
     group.add(mesh);
   }
 }
@@ -268,7 +270,7 @@ function addMarkings(group: THREE.Group, { roads, signals, parking }: City): voi
 
 /** Прямоугольники разметки: зебры и стоп-линии. */
 function addMarks(group: THREE.Group, marks: Mark[]): void {
-  instanced(group, flat(1, 1), lambert(COLORS.marking), marks, (k, m) => {
+  instanced(group, flat(1, 1), surface(COLORS.marking, 'marking'), marks, (k, m) => {
     m.makeRotationY(-(k.turn ?? 0)).scale(new THREE.Vector3(k.w, 1, k.d)).setPosition(k.x, 0.03, k.y);
   });
 }
@@ -315,7 +317,7 @@ function addTrees(group: THREE.Group, items: Obstacle[]): void {
     c.set(pick(TREES, o.tint));
   };
   instanced(group, trunk, lambert(COLORS.trunk), items, placeTrunk, true);
-  instanced(group, crown, lambert('#ffffff'), items, placeCrown, true);
+  instanced(group, crown, lambert('#ffffff'), items, placeCrown, true, CHUNK, SENSOR_LAYER);
 }
 
 function addWalls(group: THREE.Group, items: Obstacle[]): void {
@@ -332,7 +334,7 @@ function addPoles(group: THREE.Group, city: City, poles: Obstacle[]): void {
   });
 }
 
-/** Стоящие машины выглядят как машины трафика, но никогда не двигаются. */
+/** Стоящие машины для камер сети. Подробные, для человека, ставит cityDetails. */
 function addParkedCars(group: THREE.Group, city: City): void {
   const cars = city.parking.bays.flatMap((b) => b?.slots ?? []).flatMap((s) => s.car ?? []);
   const { length: L, width: W } = PARKED;
@@ -347,6 +349,8 @@ function addParkedCars(group: THREE.Group, city: City): void {
         if (painted) c.set(pick(CARS, car.tint));
       },
       true,
+      CHUNK,
+      SENSOR_LAYER,
     );
   part(L, 0.55, W, '#ffffff', 0, 0.6, true);
   part(L * 0.48, 0.45, W * 0.84, COLORS.carDark, -0.25, 1.1);

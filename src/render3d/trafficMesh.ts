@@ -1,16 +1,23 @@
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { lerp, lerpAngle } from '../core/math.ts';
 import { DEFAULT_VEHICLE } from '../core/vehicle.ts';
 import { CARS, COLORS, LIGHTS, PEDESTRIANS, pick } from '../render/palette.ts';
 import type { Traffic } from '../traffic/traffic.ts';
 import { DIR_X, DIR_Y } from '../world/roadNetwork.ts';
 import type { Light } from '../world/signals.ts';
-import { carTrim } from './cityDetails.ts';
-import { DETAIL_LAYER } from './surface.ts';
+import { BODIES, bodyFor, carShape, glassMaterial, paintMaterial, wheelSet } from './carShape.ts';
+import { DETAIL_LAYER, SENSOR_LAYER } from './surface.ts';
 
 const MAX_CARS = 80;
 const MAX_PEDESTRIANS = 200;
 const MAX_LAMPS = 1500;
+/** Дальше подробных машин и людей не рисуем: их там всё равно не разглядеть, м. */
+const CAR_RANGE = 320;
+const PERSON_RANGE = 170;
+/** Радиан взмаха ноги на метр пути и размах шага. */
+const STRIDE = 4.4;
+const SWING = 0.55;
 /** На каком расстоянии от машины рисуются огни светофоров, м. */
 const LAMP_RANGE = 230;
 const LAMPS: Light[] = ['red', 'yellow', 'green'];
@@ -24,8 +31,12 @@ export class TrafficMesh {
   readonly root = new THREE.Group();
   private readonly body: Part;
   private readonly brake: Part;
-  private readonly roof: Part;
   private readonly carParts: Part[];
+  private readonly fineCars: { paint: THREE.InstancedMesh; brake: THREE.InstancedMesh; rest: THREE.InstancedMesh[] }[];
+  /** Туловище с головой, потом ноги и руки: где крепится и в какую сторону машет. */
+  private readonly torso: THREE.InstancedMesh;
+  private readonly limbs: { mesh: THREE.InstancedMesh; height: number; side: number; way: number; painted: boolean }[];
+  private readonly limb = new THREE.Matrix4();
   private readonly coat: THREE.InstancedMesh;
   private readonly head: THREE.InstancedMesh;
   private readonly legs: THREE.InstancedMesh;
@@ -50,16 +61,21 @@ export class TrafficMesh {
       part(0.68, 0.6, W + 0.04, '#17191b', wheelbase / 2, 0.32),
       part(0.68, 0.6, W + 0.04, '#17191b', -wheelbase / 2, 0.32),
     ];
-    // Мелочи видит только человек.
-    const { roof, trim } = carTrim();
-    const extra = (geometry: THREE.BufferGeometry, material: THREE.Material): Part => {
-      const mesh = this.add(geometry, material, MAX_CARS);
-      mesh.layers.set(DETAIL_LAYER);
-      mesh.castShadow = false;
-      return { mesh, local: new THREE.Matrix4() };
-    };
-    this.roof = extra(roof, new THREE.MeshLambertMaterial());
-    this.carParts.push(this.roof, extra(trim, new THREE.MeshLambertMaterial({ vertexColors: true })));
+    for (const { mesh } of this.carParts) mesh.layers.set(SENSOR_LAYER);
+
+    // Человек видит другие машины: округлые, трёх видов.
+    const wheels = wheelSet();
+    const matte = new THREE.MeshLambertMaterial({ vertexColors: true });
+    const paint = paintMaterial();
+    const glass = glassMaterial();
+    this.fineCars = BODIES.map((kind) => {
+      const { body, roof, glass: panes, trim, mirrors, brake } = carShape(kind);
+      return {
+        paint: this.fine(mergeGeometries([body, roof]), paint, MAX_CARS),
+        brake: this.fine(brake, new THREE.MeshLambertMaterial(), MAX_CARS),
+        rest: [this.fine(panes, glass, MAX_CARS), this.fine(mergeGeometries([trim, mirrors, wheels]), matte, MAX_CARS)],
+      };
+    });
 
     const person = (geometry: THREE.BufferGeometry, color: string) =>
       this.add(geometry, new THREE.MeshLambertMaterial({ color }), MAX_PEDESTRIANS);
@@ -67,6 +83,25 @@ export class TrafficMesh {
     this.coat = person(new THREE.BoxGeometry(0.36, 0.7, 0.52).translate(0, 1.18, 0), '#ffffff');
     // Фигурки безликие: голова того же цвета, что и одежда.
     this.head = person(new THREE.SphereGeometry(0.17, 10, 8).translate(0, 1.7, 0), '#ffffff');
+    for (const mesh of [this.legs, this.coat, this.head]) mesh.layers.set(SENSOR_LAYER);
+
+    const cloth = new THREE.MeshLambertMaterial();
+    const trousers = new THREE.MeshLambertMaterial({ color: '#33383d' });
+    this.torso = this.fine(
+      mergeGeometries([
+        new THREE.CapsuleGeometry(0.17, 0.36, 4, 10).scale(0.82, 1, 1.18).translate(0, 1.17, 0),
+        new THREE.CapsuleGeometry(0.055, 0.06, 2, 8).translate(0, 1.52, 0),
+        new THREE.SphereGeometry(0.135, 12, 10).scale(1, 1.18, 0.95).translate(0, 1.69, 0),
+      ]),
+      cloth,
+      MAX_PEDESTRIANS,
+    );
+    const leg = mergeGeometries([new THREE.CapsuleGeometry(0.078, 0.66, 3, 8).translate(0, -0.4, 0), new THREE.CapsuleGeometry(0.055, 0.13, 2, 6).rotateZ(Math.PI / 2).translate(0.05, -0.82, 0)]);
+    const arm = new THREE.CapsuleGeometry(0.052, 0.5, 3, 8).translate(0, -0.27, 0);
+    this.limbs = [-1, 1].flatMap((side) => [
+      { mesh: this.fine(leg, trousers, MAX_PEDESTRIANS), height: 0.9, side: side * 0.1, way: side, painted: false },
+      { mesh: this.fine(arm, cloth, MAX_PEDESTRIANS), height: 1.38, side: side * 0.255, way: -side * 0.8, painted: true },
+    ]);
 
     const lamp = new THREE.CircleGeometry(0.3, 14).rotateY(-Math.PI / 2);
     this.lamps = this.add(lamp, new THREE.MeshBasicMaterial(), MAX_LAMPS);
@@ -76,27 +111,56 @@ export class TrafficMesh {
   /** alpha: доля шага физики между прошлым и текущим положением, для плавности. */
   update(traffic: Traffic, centerX: number, centerY: number, alpha: number): void {
     const { m, frame, color } = this;
+    const counts = this.fineCars.map(() => 0);
     traffic.cars.slice(0, MAX_CARS).forEach((car, i) => {
       const v = car.vehicle;
       frame.makeRotationY(-lerpAngle(car.prevHeading, v.heading, alpha));
       frame.setPosition(lerp(car.prevX, v.x, alpha), 0, lerp(car.prevY, v.y, alpha));
       for (const { mesh, local } of this.carParts) mesh.setMatrixAt(i, m.multiplyMatrices(frame, local));
       this.body.mesh.setColorAt(i, color.set(pick(CARS, car.tint)));
-      this.roof.mesh.setColorAt(i, color);
+      const near = Math.hypot(v.x - centerX, v.y - centerY) < CAR_RANGE;
+      const kind = bodyFor(car.tint);
+      const fine = this.fineCars[kind];
+      const k = counts[kind];
+      if (near) {
+        counts[kind]++;
+        for (const mesh of [fine.paint, fine.brake, ...fine.rest]) mesh.setMatrixAt(k, frame);
+        fine.paint.setColorAt(k, color);
+      }
       this.brake.mesh.setColorAt(i, color.set(car.action.throttle < -0.02 || v.speed < 0.3 ? '#ff2a1a' : '#6b1512'));
+      if (near) fine.brake.setColorAt(k, color);
     });
+    this.fineCars.forEach(({ paint, brake, rest }, kind) => [paint, brake, ...rest].forEach((mesh) => commit(mesh, counts[kind])));
     for (const { mesh } of this.carParts) commit(mesh, Math.min(traffic.cars.length, MAX_CARS));
 
+    let people = 0;
     traffic.pedestrians.slice(0, MAX_PEDESTRIANS).forEach((p, i) => {
-      if (p.vx !== 0 || p.vy !== 0) frame.makeRotationY(-Math.atan2(p.vy, p.vx));
+      const speed = Math.hypot(p.vx, p.vy);
+      if (speed > 0) frame.makeRotationY(-Math.atan2(p.vy, p.vx));
       else frame.identity();
-      frame.setPosition(lerp(p.prevX, p.x, alpha), 0.05, lerp(p.prevY, p.y, alpha));
+      const x = lerp(p.prevX, p.x, alpha);
+      const y = lerp(p.prevY, p.y, alpha);
+      frame.setPosition(x, 0.05, y);
       color.set(pick(PEDESTRIANS, p.tint));
       for (const mesh of [this.legs, this.coat, this.head]) mesh.setMatrixAt(i, frame);
       this.coat.setColorAt(i, color);
       this.head.setColorAt(i, color);
+      if (Math.hypot(x - centerX, y - centerY) > PERSON_RANGE) return;
+      this.torso.setMatrixAt(people, frame);
+      this.torso.setColorAt(people, color);
+      // Шаг считается по пройденному пути, поэтому ноги не скользят и замирают вместе с человеком.
+      const walked = speed > 0 ? (x * p.vx + y * p.vy) / speed : 0;
+      const swing = Math.sin(walked * STRIDE + p.tint * 6) * SWING * Math.min(speed / 1.2, 1.3);
+      for (const { mesh, height, side, way, painted } of this.limbs) {
+        this.limb.makeRotationZ(swing * way).setPosition(0, height, side);
+        mesh.setMatrixAt(people, m.multiplyMatrices(frame, this.limb));
+        if (painted) mesh.setColorAt(people, color);
+      }
+      people++;
     });
     for (const mesh of [this.legs, this.coat, this.head]) commit(mesh, Math.min(traffic.pedestrians.length, MAX_PEDESTRIANS));
+
+    for (const mesh of [this.torso, ...this.limbs.map((l) => l.mesh)]) commit(mesh, people);
 
     this.updateLamps(traffic, centerX, centerY);
   }
@@ -117,6 +181,14 @@ export class TrafficMesh {
       }
     }
     commit(this.lamps, n);
+  }
+
+  /** Деталь, которую видит только человек. */
+  private fine(geometry: THREE.BufferGeometry, material: THREE.Material, count: number): THREE.InstancedMesh {
+    const mesh = this.add(geometry, material, count);
+    mesh.layers.set(DETAIL_LAYER);
+    mesh.receiveShadow = true;
+    return mesh;
   }
 
   private add(geometry: THREE.BufferGeometry, material: THREE.Material, count: number): THREE.InstancedMesh {

@@ -9,6 +9,7 @@ import { Hud } from '../ui/hud.ts';
 import { PANELS } from '../ui/panels/index.ts';
 import { TopBar } from '../ui/topBar.ts';
 import { WindowManager } from '../ui/windows.ts';
+import { FramePacer } from './pacer.ts';
 import { Session } from './session.ts';
 import { CHOICES, Settings } from './settings.ts';
 import { Stage } from './stage.ts';
@@ -24,12 +25,14 @@ export class App {
   private readonly topBar: TopBar;
   private readonly tools: DriveTools;
   private readonly drawn: Pose = { x: 0, y: 0, heading: 0, steer: 0 };
+  private readonly pacer = new FramePacer();
   private lastFrame = 0;
 
   constructor() {
     const { settings, windows } = this;
     this.session = new Session(settings, new KeyboardController(window), {
       capture: (sim) => this.stage.scene.captureSensors(sim),
+      captureSoon: (sim) => this.stage.scene.captureSensorsSoon(sim),
       say: (message) => this.trainer.say(message),
       placed: (heading) => {
         this.stage.scene.snapCamera(heading);
@@ -99,6 +102,7 @@ export class App {
 
   private frame = (time: number): void => {
     requestAnimationFrame(this.frame);
+    if (!this.pacer.shouldDraw(time)) return;
     const { session, settings } = this;
     const elapsed = (time - this.lastFrame) / 1000;
     this.lastFrame = time;

@@ -28,6 +28,8 @@ export type DriverId = 'autopilot' | 'keyboard' | 'parking' | Profile;
 export interface SessionHost {
   /** Кадры камер машины для нейросети. */
   capture(sim: Simulation): Uint8Array;
+  /** То же, но не заставляет страницу ждать видеокарту. */
+  captureSoon(sim: Simulation): Promise<Uint8Array>;
   /** Сообщение человеку. */
   say(message: string): void;
   /** Машину переставили: камере и карте надо вернуться к ней. */
@@ -259,7 +261,7 @@ export class Session {
     this.watchedAt = sim.steps;
     this.watching = true;
     models.rules
-      .decide(sim, this.host.capture(sim))
+      .decide(sim, this.host.captureSoon(sim))
       .catch((e: Error) => this.host.say(`Нейросеть не ответила: ${e.message}`))
       .finally(() => (this.watching = false));
   }
@@ -330,7 +332,7 @@ export class Session {
     const { sim, driver } = this;
     const asked = sim.steps;
     this.askedAt = asked;
-    model.decide(sim, this.host.capture(sim)).then(
+    model.decide(sim, this.host.captureSoon(sim)).then(
       (action) => {
         // Пока сеть думала, машину могли сбросить или передать другому водителю.
         if (sim !== this.sim || this.askedAt !== asked || this.driver !== driver) return;

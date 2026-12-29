@@ -181,6 +181,17 @@ export class SceneView {
 
   /** Снимает кадры для нейросети точно в текущий момент симуляции. */
   captureSensors(sim: Simulation): Uint8Array {
+    this.prepareCapture(sim);
+    return this.rig.captureSensors(this.renderer, this.scene);
+  }
+
+  /** Момент тот же, но сами кадры приходят чуть позже, без остановки страницы. */
+  captureSensorsSoon(sim: Simulation): Promise<Uint8Array> {
+    this.prepareCapture(sim);
+    return this.rig.captureSensorsSoon(this.renderer, this.scene);
+  }
+
+  private prepareCapture(sim: Simulation): void {
     const v = sim.vehicle;
     this.showCity(sim.city);
     this.setPose(v);
@@ -188,7 +199,6 @@ export class SceneView {
     this.renderer.shadowMap.needsUpdate = true;
     this.renderer.setScissorTest(false);
     this.captured = true;
-    return this.rig.captureSensors(this.renderer, this.scene);
   }
 
   /** main = null, когда главный вид занят 2D-картой. */
@@ -220,6 +230,7 @@ export class SceneView {
       const lean = inside ? 0.5 : 1.3;
       this.car.tilt(sim.vehicle.roll * lean, sim.vehicle.pitch * lean);
       detail.value = 1;
+      renderer.shadowMap.needsUpdate = true; // тени от подробных предметов: камеры сети видят тени от простых
       renderer.render(this.scene, inside ? this.cabin : this.chase);
       this.car.tilt(0, 0); // камеры датчиков закреплены ровно
       detail.value = 0; // камеры машины видят мир без рисунка, как при обучении

@@ -297,6 +297,8 @@ body[data-view='2d'] #map-tools {
 /* Приборы */
 
 #hud {
+  user-select: none;
+  -webkit-user-select: none;
   position: absolute;
   left: 0;
   bottom: 0;
