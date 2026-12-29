@@ -97,6 +97,10 @@ export class SteadyScene {
   groundBlend = 1;
   /** Откуда мы смотрим на картину. */
   readonly pose: Pose = { x: 0, y: 0, heading: 0, steer: 0 };
+  /** Машины и люди из последнего ответа: они закрывают от камер дорогу. */
+  blockers: Blob[] = [];
+  /** Сколько раз картина начиналась заново. */
+  trips = 0;
   readonly path = new SteadyPath();
   readonly readings: Readings = { targetSpeed: 0, speed: 0, light: [0, 0, 0], lane: null, left: false };
   thought: Thought | null = null;
@@ -112,6 +116,7 @@ export class SteadyScene {
     this.thought = null;
     for (const list of Object.values(this.things)) list.length = 0;
     this.path.clear();
+    this.trips++;
     this.guess.reset();
     this.groundBlend = 1;
     this.changed = true;
@@ -159,6 +164,7 @@ export class SteadyScene {
     this.groundBlend = this.soft && !first ? 0 : 1;
 
     const scene = readScene(view, thought.objects);
+    this.blockers = [...scene.cars, ...scene.people];
     for (const kind of Object.keys(RULES) as Kind[]) {
       if (!this.soft) this.things[kind].length = 0;
       this.match(kind, scene[kind], thought);

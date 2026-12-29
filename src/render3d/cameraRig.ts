@@ -50,6 +50,26 @@ export const SENSOR_CAMERAS = SENSOR_FRAMES.map(({ name, camera, width, height, 
   return { name, forward: mount.pos[0], right: mount.pos[2], yaw: mount.yaw, across: THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(radians(mount.across) / 2) * share)), width, height };
 });
 
+/** Устройство каждого кадра: где камера, куда смотрит (рад) и как точка мира попадает в пиксель. По нему краска с кадров ложится на дорогу. */
+export const SENSOR_LENSES = SENSOR_FRAMES.map(({ name, camera, width, height, crop }) => {
+  const { pos, yaw, pitch, across } = MOUNTS[camera];
+  const whole = SENSOR_FRAMES.find((f) => f.name === camera)!;
+  const zoom = crop?.zoom ?? 1;
+  return {
+    name,
+    forward: pos[0],
+    up: pos[1],
+    right: pos[2],
+    yaw: radians(yaw),
+    pitch: radians(pitch),
+    focus: (whole.width * zoom) / 2 / Math.tan(radians(across) / 2),
+    centerX: (whole.width * zoom) / 2 - (crop?.x ?? 0),
+    centerY: (whole.height * zoom) / 2 - (crop?.y ?? 0),
+    width,
+    height,
+  };
+});
+
 function target(width: number, height: number): THREE.WebGLRenderTarget {
   const t = new THREE.WebGLRenderTarget(width, height, { samples: 4 });
   // Пишем и читаем в sRGB, чтобы байты кадра совпадали с тем, что видно на экране.
