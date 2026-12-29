@@ -1,11 +1,13 @@
 import type { Vec2 } from '../core/math.ts';
-import type { Simulation } from '../core/simulation.ts';
+import { DT, type Simulation } from '../core/simulation.ts';
 import type { Pose } from '../core/vehicle.ts';
 import type { NeuralDriver, Thought } from '../neural/neuralDriver.ts';
 import type { SeenSlot } from '../neural/slotFinder.ts';
+import { SteadyPath, SteadyScene } from '../neural/steadyScene.ts';
 import { GpsView } from '../render2d/gpsView.ts';
 import { MapView } from '../render2d/mapView.ts';
-import { PerceptionView } from '../render2d/perceptionView.ts';
+import { GroundPicture } from '../render2d/groundPicture.ts';
+import { PerceptionView, type WeaveOverlay } from '../render2d/perceptionView.ts';
 import { CAMERA_IDS, type CameraId } from '../render3d/cameraRig.ts';
 import { SceneView, type Rect } from '../render3d/sceneView.ts';
 import { Lidar } from '../sensors/lidar.ts';
@@ -30,6 +32,10 @@ export class Stage {
   private readonly main = byId('main-view');
   private readonly lidar = new Lidar();
   private readonly gps = new GpsView(byId<HTMLCanvasElement>('gps-map'));
+  /** Спокойная картина того, что видит сеть, одна на все её экраны. */
+  private readonly steady = new SteadyScene();
+  private readonly ground = new GroundPicture();
+  private readonly weavePath = new SteadyPath();
   private readonly bigEyes: PerceptionView;
   private readonly miniEyes: PerceptionView;
   /** Экран на приборной панели, виден из салона. */
@@ -42,10 +48,10 @@ export class Stage {
     this.scene = new SceneView(byId<HTMLCanvasElement>('scene'), sim, this.lidar);
     this.bigMap = new MapView(byId<HTMLCanvasElement>('big-map'), 7, host.goTo);
     this.miniMap = new MapView(byId<HTMLCanvasElement>('mini-map'), 1.6, host.goTo);
-    this.bigEyes = new PerceptionView(byId<HTMLCanvasElement>('big-eyes'), host.park);
-    this.miniEyes = new PerceptionView(byId<HTMLCanvasElement>('mini-eyes'), host.park);
+    this.bigEyes = new PerceptionView(byId<HTMLCanvasElement>('big-eyes'), this.steady, this.ground, host.park);
+    this.miniEyes = new PerceptionView(byId<HTMLCanvasElement>('mini-eyes'), this.steady, this.ground, host.park);
     const dash = document.createElement('canvas');
-    this.dashEyes = new PerceptionView(dash, host.park);
+    this.dashEyes = new PerceptionView(dash, this.steady, this.ground, host.park);
     this.dashEyes.resize(DASH, 2);
     this.scene.addScreen(dash);
 
@@ -60,6 +66,10 @@ export class Stage {
         path: settings.get('seePath'),
       };
       for (const v of this.eyes) v.setLayers(layers);
+    });
+    settings.bind(['smoothEyes'], () => {
+      this.steady.soft = settings.get('smoothEyes');
+      this.steady.reset();
     });
     settings.bind(['showMap', 'showEyes', 'showGps', 'showCameras'], () => {
       const show = { 'tile-map': settings.get('showMap'), 'tile-eyes': settings.get('showEyes'), 'tile-gps': settings.get('showGps'), cameras: settings.get('showCameras') };
@@ -101,13 +111,28 @@ export class Stage {
 
     const thought = eyes?.thought ?? null;
     const missing = !eyes ? 'Нейросеть сейчас не смотрит' : thought ? 'Модель обучена без зрения.\nОбучи её ещё раз' : '';
+    if (!this.showsEyes) return;
+    this.steady.update(thought, pose, sim.steps * DT - (1 - alpha) * DT, dt);
+    this.ground.update(this.steady);
     const own = sim === session.sim && thought;
-    const parking = own ? session.parkingOverlay(thought) : null;
-    const weave = own ? session.weaveOverlay(thought) : null;
+    const parking = own ? session.parkingOverlay(this.steady.pose) : null;
+    const weave = own ? this.steadyWeave(session, dt) : null;
     for (const v of this.eyes) v.netDrives = session.neural !== null;
-    if (view === 'net') this.bigEyes.draw(thought, missing, parking, weave);
-    if (inside && this.dashEyes.draw(thought, missing, parking, weave)) this.scene.refreshScreen();
-    this.miniEyes.draw(thought, missing, parking, weave);
+    if (view === 'net') this.bigEyes.draw(missing, parking, weave);
+    if (inside && this.dashEyes.draw(missing, parking, weave)) this.scene.refreshScreen();
+    this.miniEyes.draw(missing, parking, weave);
+  }
+
+  /** Путь шашки пересчитывается заново 10 раз в секунду, поэтому он тоже перетекает, а не прыгает. */
+  private steadyWeave(session: Session, dt: number): WeaveOverlay | null {
+    const weave = session.weaveOverlay(this.steady.pose);
+    if (!weave || !this.steady.soft) {
+      this.weavePath.clear();
+      return weave;
+    }
+    this.weavePath.aim(weave.path.map((p) => ({ ...p, heading: 0 })), Infinity);
+    this.weavePath.move(dt);
+    return { ...weave, path: this.weavePath.points };
   }
 
   private get eyes(): PerceptionView[] {

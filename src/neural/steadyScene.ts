@@ -1,0 +1,375 @@
+import { clamp, lerp, wrapAngle } from '../core/math.ts';
+import type { Pose } from '../core/vehicle.ts';
+import { VIEW } from '../sensors/viewGrid.ts';
+import type { Thought } from './neuralDriver.ts';
+import { PathGuess, type PathPoint } from './pathGuess.ts';
+import { readScene, type Blob, type SeenLight } from './perception.ts';
+import type { SeenSlot } from './slotFinder.ts';
+
+const CELLS = VIEW.rows * VIEW.cols;
+/** Сколько первых слоёв ответа накапливается: дорога и разметка. */
+const LAYERS = 2;
+/** Доля нового ответа в накопленной дороге. Меньше: спокойнее, но новое появляется позже. */
+const GROUND_GAIN = 0.35;
+/** Сколько секунд ещё рисовать после последнего изменения, чтобы всё успело доехать до места. */
+const SETTLE = 1;
+/** Линию пути считаем не короче этого: конец обрезается плавно, м. */
+const PATH_REACH = 18;
+const LIGHT_COLORS = ['red', 'yellow', 'green'] as const;
+
+export type Kind = 'cars' | 'people' | 'slots' | 'lights';
+
+interface Rules {
+  /** Дальше этого от ожидаемого места это уже другой предмет, м. */
+  gate: number;
+  /** Насколько верить новому месту и новой скорости, от 0 до 1. */
+  place: number;
+  speed: number;
+  /** Сколько ответов подряд предмет может не находиться, прежде чем начнёт таять. */
+  patience: number;
+  /** Как заметен предмет, пока его видели один раз: чаще всего это случайная вспышка. */
+  first: number;
+}
+
+const RULES: Record<Kind, Rules> = {
+  cars: { gate: 3.5, place: 0.45, speed: 0.15, patience: 3, first: 0.3 },
+  // Человека показываем сразу: пропустить его хуже, чем показать лишнего.
+  people: { gate: 1.8, place: 0.45, speed: 0.12, patience: 3, first: 1 },
+  slots: { gate: 1.6, place: 0.3, speed: 0, patience: 4, first: 0.3 },
+  lights: { gate: 2.5, place: 0.3, speed: 0, patience: 4, first: 1 },
+};
+
+/** Предмет, за которым экран следит от ответа к ответу. Поля Blob: где он сейчас относительно машины. */
+export interface Track extends Blob {
+  /** Насколько он уже проявился, от 0 до 1. */
+  alpha: number;
+  parallel: boolean;
+  /** Яркость красного, жёлтого и зелёного у светофора. */
+  lamps: [number, number, number];
+  /** Последний необработанный ответ сети про этот предмет. */
+  seen: Blob;
+  thought: Thought;
+  /** Место и скорость в городе, м и м/с. */
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  /** Недоигранная поправка: её мы показываем не рывком, а постепенно. */
+  shiftX: number;
+  shiftY: number;
+  /** Направление в городе: показанное и то, к которому поворачиваем. */
+  turn: number;
+  wantedTurn: number;
+  hits: number;
+  missed: number;
+}
+
+/** Показания сети, у которых сглажены скачки. */
+export interface Readings {
+  targetSpeed: number;
+  speed: number;
+  light: [number, number, number];
+  lane: number | null;
+  left: boolean;
+}
+
+/**
+ * Сеть отвечает 10 раз в секунду, и каждый ответ немного отличается от прошлого. Здесь ответы складываются в спокойную картину:
+ * предметы и дорога закреплены в городе, между ответами едут вместе с машиной, а поправки доигрываются плавно.
+ * Нужно только экрану. Сеть за рулём работает со своими ответами напрямую.
+ */
+export class SteadyScene {
+  /** false: показывать каждый ответ как есть, со всеми скачками. */
+  soft = true;
+  readonly things: Record<Kind, Track[]> = { cars: [], people: [], slots: [], lights: [] };
+  /** Накопленные дорога и разметка и поза, в которой стояла машина. */
+  ground: Float32Array = new Float32Array(CELLS * LAYERS);
+  readonly groundPose: Pose = { x: 0, y: 0, heading: 0, steer: 0 };
+  /** Растёт с каждым новым ответом. */
+  answers = 0;
+  /** Насколько новая дорога сменила прежнюю, от 0 до 1. */
+  groundBlend = 1;
+  /** Откуда мы смотрим на картину. */
+  readonly pose: Pose = { x: 0, y: 0, heading: 0, steer: 0 };
+  readonly path = new SteadyPath();
+  readonly readings: Readings = { targetSpeed: 0, speed: 0, light: [0, 0, 0], lane: null, left: false };
+  thought: Thought | null = null;
+  /** Изменилось ли что-то с прошлого кадра. */
+  changed = true;
+  private readonly guess = new PathGuess();
+  private time = 0;
+  private sinceChange = 0;
+  private sinceAnswer = 0;
+  private gap = 0.1;
+
+  reset(): void {
+    this.thought = null;
+    for (const list of Object.values(this.things)) list.length = 0;
+    this.path.clear();
+    this.guess.reset();
+    this.groundBlend = 1;
+    this.changed = true;
+    this.sinceChange = 0;
+  }
+
+  /** pose и time: где машина нарисована в этом кадре и когда это, с. dt: настоящее время кадра, с. */
+  update(thought: Thought | null, pose: Pose, time: number, dt: number): void {
+    if (!thought?.view) {
+      if (this.thought) this.reset();
+      return;
+    }
+    const { soft } = this;
+    const passed = time - this.time;
+    // Начали заново или машину переставили: прошлая картина больше не подходит.
+    if (this.thought && (passed < -0.05 || passed > 2 || Math.hypot(pose.x - this.pose.x, pose.y - this.pose.y) > 20)) this.reset();
+    this.time = time;
+    const fresh = thought !== this.thought;
+    const at = soft ? pose : thought.pose;
+    this.sinceChange += dt;
+    if (fresh || Math.hypot(at.x - this.pose.x, at.y - this.pose.y) > 1e-4 || Math.abs(at.heading - this.pose.heading) > 1e-5) this.sinceChange = 0;
+    Object.assign(this.pose, at);
+    this.changed = this.sinceChange < SETTLE;
+    if (!this.changed) return;
+
+    // На ускоренном времени всё должно успевать за машиной.
+    const ease = soft ? Math.max(dt, passed) : Infinity;
+    this.sinceAnswer += dt;
+    this.groundBlend = soft ? Math.min(this.groundBlend + dt / this.gap, 1) : 1;
+    if (soft) for (const kind of Object.keys(RULES) as Kind[]) for (const t of this.things[kind]) advance(t, Math.max(passed, 0));
+    if (fresh) this.take(thought, thought.view);
+    for (const kind of Object.keys(RULES) as Kind[]) this.settle(kind, ease);
+    this.path.move(ease);
+    this.settleReadings(thought, ease);
+  }
+
+  /** Новый ответ сети. */
+  private take(thought: Thought, view: Float32Array): void {
+    const first = !this.thought;
+    this.gap = clamp(this.sinceAnswer, 0.05, 0.25);
+    this.sinceAnswer = 0;
+    this.answers++;
+    this.ground = this.soft && !first ? accumulate(this.ground, this.groundPose, view, thought.pose) : view.slice(0, CELLS * LAYERS);
+    Object.assign(this.groundPose, thought.pose);
+    this.groundBlend = this.soft && !first ? 0 : 1;
+
+    const scene = readScene(view);
+    for (const kind of Object.keys(RULES) as Kind[]) {
+      if (!this.soft) this.things[kind].length = 0;
+      this.match(kind, scene[kind], thought);
+    }
+    const reach = thought.targetSpeed * 2;
+    this.path.aim(reach < 1 ? [] : this.guess.find(view, thought.steer, thought.speed, Math.max(reach, PATH_REACH)), reach < 1 ? 0 : reach + 2.2);
+    this.thought = thought;
+  }
+
+  /** Находит, какой предмет из ответа какому прежнему соответствует: сначала самые близкие пары. */
+  private match(kind: Kind, seen: readonly Blob[], thought: Thought): void {
+    const { pose, at } = thought;
+    const { gate, place, speed } = RULES[kind];
+    const list = this.things[kind];
+    const lag = Math.max(this.time - at, 0);
+    const spots = seen.map((b) => toWorld(b, pose));
+    const pairs: { t: Track; i: number; dist: number }[] = [];
+    for (const t of list) {
+      const k = drift(t) * lag;
+      spots.forEach((p, i) => {
+        const dist = Math.hypot(p.x - t.x + t.vx * k, p.y - t.y + t.vy * k);
+        if (dist < gate) pairs.push({ t, i, dist });
+      });
+    }
+    pairs.sort((a, b) => a.dist - b.dist);
+    const matched = new Set<Track>();
+    const used = new Set<number>();
+    for (const { t, i } of pairs) {
+      if (matched.has(t) || used.has(i)) continue;
+      matched.add(t);
+      used.add(i);
+      const k = drift(t) * lag;
+      const dx = spots[i].x - t.x + t.vx * k;
+      const dy = spots[i].y - t.y + t.vy * k;
+      const between = Math.max(at - t.thought.at, 0.05);
+      // По двум первым ответам скорость видна сразу, потом она только уточняется.
+      const learn = (speed && t.hits === 1 ? 0.7 : speed) / between;
+      t.vx += dx * learn;
+      t.vy += dy * learn;
+      t.x += dx * place;
+      t.y += dy * place;
+      t.shiftX -= dx * place;
+      t.shiftY -= dy * place;
+      // У почти квадратного пятна направление случайное, поэтому его слушаем слабее.
+      const b = seen[i];
+      const trust = 0.5 * clamp((b.length / b.width - 1.1) / 0.7, 0, 1);
+      t.wantedTurn += halfTurn(b.angle + pose.heading - t.wantedTurn) * trust;
+      t.seen = b;
+      t.thought = thought;
+      t.hits++;
+      t.missed = 0;
+    }
+    for (const t of list) if (!matched.has(t)) t.missed++;
+    seen.forEach((b, i) => {
+      if (used.has(i)) return;
+      const turn = b.angle + pose.heading;
+      list.push({
+        ...b, ...spots[i], seen: b, thought, turn, wantedTurn: turn, vx: 0, vy: 0, shiftX: 0, shiftY: 0,
+        alpha: 0, hits: 1, missed: 0, parallel: (b as SeenSlot).parallel ?? false, lamps: [...lampsOf(b)],
+      });
+    });
+  }
+
+  private settle(kind: Kind, dt: number): void {
+    const { patience, first } = RULES[kind];
+    const { pose, soft } = this;
+    const list = this.things[kind];
+    const cos = Math.cos(pose.heading);
+    const sin = Math.sin(pose.heading);
+    const quick = toward(dt, 0.12);
+    const slow = toward(dt, 0.18);
+    for (const t of list) {
+      t.shiftX *= 1 - quick;
+      t.shiftY *= 1 - quick;
+      t.turn += halfTurn(t.wantedTurn - t.turn) * slow;
+      t.length += (t.seen.length - t.length) * slow;
+      t.width += (t.seen.width - t.width) * slow;
+      const dx = t.x + t.shiftX - pose.x;
+      const dy = t.y + t.shiftY - pose.y;
+      t.forward = dx * cos + dy * sin;
+      t.right = dy * cos - dx * sin;
+      t.angle = t.turn - pose.heading;
+      if (kind === 'lights') lampsOf(t.seen).forEach((v, k) => (t.lamps[k] += (v - t.lamps[k]) * quick));
+      if (kind === 'slots') t.parallel = (t.seen as SeenSlot).parallel;
+      const inView = t.forward < VIEW.ahead && t.forward > VIEW.ahead - VIEW.rows * VIEW.cell && Math.abs(t.right) < VIEW.side;
+      const visible = t.missed < patience && inView ? (t.hits > 1 || !soft ? 1 : first) : 0;
+      t.alpha += (visible - t.alpha) * (visible > t.alpha ? quick : slow);
+    }
+    this.things[kind] = list.filter((t) => t.alpha > 0.02 || t.missed < patience);
+  }
+
+  private settleReadings({ targetSpeed, speed, light, lane, left }: Thought, dt: number): void {
+    const { readings: r } = this;
+    const k = toward(dt, 0.2);
+    r.targetSpeed += (targetSpeed - r.targetSpeed) * k;
+    r.speed += (speed - r.speed) * k;
+    for (let i = 0; i < 3; i++) r.light[i] += (clamp(light?.[i + 1] ?? 0, 0, 1) - r.light[i]) * k;
+    r.lane = lane === null ? null : r.lane === null ? lane : r.lane + (lane - r.lane) * k;
+    r.left = left;
+  }
+}
+
+/** Линия на дороге, которая перетекает из одного положения в другое. */
+export class SteadyPath {
+  points: PathPoint[] = [];
+  private wanted: readonly PathPoint[] = [];
+  private reach = 0;
+  private wantedReach = 0;
+
+  clear(): void {
+    this.points = [];
+    this.wanted = [];
+    this.reach = this.wantedReach = 0;
+  }
+
+  /** reach: докуда рисовать, м вдоль линии. */
+  aim(points: readonly PathPoint[], reach: number): void {
+    if (points.length) this.wanted = points;
+    this.wantedReach = reach;
+    if (!this.points.length) this.points = points.map((p) => ({ ...p }));
+  }
+
+  move(dt: number): void {
+    const k = toward(dt, 0.18);
+    this.reach += (this.wantedReach - this.reach) * k;
+    this.wanted.forEach((w, i) => {
+      const p = this.points[i];
+      if (!p) return this.points.push({ ...w });
+      p.forward += (w.forward - p.forward) * k;
+      p.right += (w.right - p.right) * k;
+      p.heading += wrapAngle(w.heading - p.heading) * k;
+    });
+    this.points.length = Math.min(this.points.length, this.wanted.length);
+  }
+
+  /** Точки до текущей длины; последняя стоит ровно на конце, чтобы длина менялась не ступеньками. */
+  get visible(): PathPoint[] {
+    const out: PathPoint[] = [];
+    let s = 2.1;
+    for (const [i, p] of this.points.entries()) {
+      const last = this.points[i - 1];
+      const step = last ? Math.hypot(p.forward - last.forward, p.right - last.right) : 0;
+      if (last && s + step > this.reach) {
+        const t = clamp((this.reach - s) / Math.max(step, 1e-6), 0, 1);
+        if (t > 0) out.push({ forward: lerp(last.forward, p.forward, t), right: lerp(last.right, p.right, t), heading: lerp(last.heading, p.heading, t) });
+        break;
+      }
+      s += step;
+      out.push(p);
+    }
+    return out;
+  }
+}
+
+/** Какую долю пути до цели пройти за dt, чтобы время доводки не зависело от частоты кадров. */
+export function toward(dt: number, seconds: number): number {
+  return 1 - Math.exp(-dt / seconds);
+}
+
+function advance(t: Track, dt: number): void {
+  const k = drift(t) * dt;
+  t.x += t.vx * k;
+  t.y += t.vy * k;
+}
+
+/** Медленное движение неотличимо от дрожания ответа, поэтому стоящие машины не двигаем. */
+function drift({ vx, vy }: Track): number {
+  const t = clamp((Math.hypot(vx, vy) - 0.5) / 1.2, 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+/** У пятна нет переда и зада, поэтому поворот считается по кратчайшей стороне в пределах четверти оборота. */
+function halfTurn(a: number): number {
+  return wrapAngle(a * 2) / 2;
+}
+
+function lampsOf(b: Blob): [number, number, number] {
+  const { color } = b as SeenLight;
+  return LIGHT_COLORS.map((c) => +(c === color)) as [number, number, number];
+}
+
+function toWorld({ forward, right }: Blob, { x, y, heading }: Pose): { x: number; y: number } {
+  const cos = Math.cos(heading);
+  const sin = Math.sin(heading);
+  return { x: x + forward * cos - right * sin, y: y + forward * sin + right * cos };
+}
+
+/** Переносит накопленную дорогу в новую позу машины и подмешивает новый ответ. */
+function accumulate(old: Float32Array, from: Pose, view: Float32Array, to: Pose): Float32Array {
+  const out = new Float32Array(CELLS * LAYERS);
+  const { rows, cols, cell, ahead, side } = VIEW;
+  const cos = Math.cos(to.heading - from.heading);
+  const sin = Math.sin(to.heading - from.heading);
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const baseF = dx * Math.cos(from.heading) + dy * Math.sin(from.heading);
+  const baseR = dy * Math.cos(from.heading) - dx * Math.sin(from.heading);
+  for (let r = 0, i = 0; r < rows; r++) {
+    const f = ahead - (r + 0.5) * cell;
+    for (let c = 0; c < cols; c++, i++) {
+      const q = (c + 0.5) * cell - side;
+      const v = (ahead - (baseF + f * cos - q * sin)) / cell - 0.5;
+      const u = (baseR + f * sin + q * cos + side) / cell - 0.5;
+      const row = Math.floor(v);
+      const col = Math.floor(u);
+      if (row < 0 || col < 0 || row >= rows - 1 || col >= cols - 1) {
+        for (let k = 0; k < LAYERS; k++) out[k * CELLS + i] = view[k * CELLS + i];
+        continue;
+      }
+      const fv = v - row;
+      const fu = u - col;
+      for (let k = 0; k < LAYERS; k++) {
+        const o = k * CELLS + row * cols + col;
+        const before = lerp(lerp(old[o], old[o + 1], fu), lerp(old[o + cols], old[o + cols + 1], fu), fv);
+        out[k * CELLS + i] = lerp(before, view[k * CELLS + i], GROUND_GAIN);
+      }
+    }
+  }
+  return out;
+}

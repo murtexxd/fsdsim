@@ -292,13 +292,13 @@ export class Session {
   }
 
   /** Путь шашек поверх экрана сети. */
-  weaveOverlay({ pose }: Thought): WeaveOverlay | null {
+  weaveOverlay(pose: Pose): WeaveOverlay | null {
     const { weave } = this.autopilot;
     return this.driver === 'autopilot' && weave ? { state: weave.state, path: this.autopilot.weavePath(this.sim).map((p) => toCar(p, pose)) } : null;
   }
 
   /** Ход автопарковки поверх экрана сети. */
-  parkingOverlay({ pose }: Thought): ParkingOverlay | null {
+  parkingOverlay(pose: Pose): ParkingOverlay | null {
     if (this.driver !== 'parking') return null;
     const local = (p: Vec2) => toCar(p, pose);
     const { spot, path, message } = this.parking;

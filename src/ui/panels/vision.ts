@@ -48,6 +48,7 @@ export const visionPanel: Panel = ({ settings, session }) => {
         toggle(settings, 'seeLights', 'Светофоры'),
         toggle(settings, 'seePath', 'Куда поедет'),
       ),
+      section('Картинка', toggle(settings, 'smoothEyes', 'Сглаживать дёргания'), h('p', { className: 'note' }, 'Выключи, чтобы увидеть каждый ответ сети как есть. На езду это не влияет.')),
       button('Открыть её экран крупно', () => settings.set({ view: 'net' })),
     ],
     update() {

@@ -2,21 +2,22 @@ import { clamp } from '../core/math.ts';
 import { DEFAULT_VEHICLE } from '../core/vehicle.ts';
 import type { WeaveState } from '../control/weaver.ts';
 import type { Thought } from '../neural/neuralDriver.ts';
-import { PathGuess } from '../neural/pathGuess.ts';
-import { readScene, type Blob, type Scene, type SeenLight } from '../neural/perception.ts';
+import type { PathPoint } from '../neural/pathGuess.ts';
+import type { Blob } from '../neural/perception.ts';
 import type { SeenSlot } from '../neural/slotFinder.ts';
+import type { Readings, SteadyScene, Track } from '../neural/steadyScene.ts';
 import { COLORS, LIGHTS } from '../render/palette.ts';
 import { VIEW } from '../sensors/viewGrid.ts';
+import type { GroundPicture } from './groundPicture.ts';
 
 const SCREEN = { back: '#101316', car: '#a9b4bd', person: '#ffb347', path: '76 154 255', slot: '110 176 255', chosen: '72 214 130', text: '#e9ebec', muted: '#98a0a6' };
-/** Во сколько раз сглаживается сетка сети перед рисованием. */
-const SMOOTH = 4;
-const CELLS = VIEW.rows * VIEW.cols;
 /** Воображаемая камера позади и выше машины: метры и наклон вниз. */
 const EYE = { back: 13, height: 9, pitch: 0.42 };
+/** Дальше позади картинки уже нет, а за камерой перспектива выворачивается, м. */
+const BEHIND = VIEW.ahead - VIEW.rows * VIEW.cell;
 const PITCH_COS = Math.cos(EYE.pitch);
 const PITCH_SIN = Math.sin(EYE.pitch);
-const LIGHT_NAMES = ['', 'red', 'yellow', 'green'] as const;
+const LIGHT_NAMES = ['red', 'yellow', 'green'] as const;
 /** Размер, которым рисуется свободное место, м: сеть закрашивает только его середину. */
 const SLOT_SIZE = { across: [4.8, 2.4], parallel: [5.9, 2.1] } as const;
 
@@ -43,26 +44,30 @@ const WEAVE_LOOK: Record<WeaveState, { color: string; text: string }> = {
 /** Что рисовать на экране. Сама сеть от этого не меняется. */
 export type EyeLayers = Record<'ground' | 'cars' | 'people' | 'slots' | 'lights' | 'path', boolean>;
 
+/** Слои тени под машиной: насколько слой шире машины, м, и его темнота. */
+const SHADOW = Array.from({ length: 7 }, (_, i) => [0.9 - i * 0.14, 0.03 + i * 0.012] as const);
+
 type Point = [number, number];
 
 /**
  * Экран «Глазами сети». Рисует только ответ нейросети: ни одно число здесь
- * не берётся из симулятора, поэтому её ошибки видны как есть.
+ * не берётся из симулятора. Ответы приходят уже сглаженными, это делает SteadyScene.
  * Исключение: путь автопарковки и шашки автопилота, они рисуются поверх.
  */
 export class PerceptionView {
   private readonly canvas: HTMLCanvasElement;
   private readonly onPick: (slot: SeenSlot, thought: Thought) => void;
   private readonly ctx: CanvasRenderingContext2D;
-  private readonly ground = document.createElement('canvas');
-  private readonly groundCtx: CanvasRenderingContext2D;
-  private readonly image: ImageData;
-  private thought: Thought | null = null;
-  private scene: Scene = { cars: [], people: [], slots: [], lights: [] };
+  private readonly scene: SteadyScene;
+  private readonly ground: GroundPicture;
+  /** Перерисовать, даже если картина не изменилась. */
+  private stale = true;
   /** Место под курсором. */
-  private hover: SeenSlot | null = null;
+  private hover: Track | null = null;
   private layers: EyeLayers = { ground: true, cars: true, people: true, slots: true, lights: true, path: true };
-  private readonly path = new PathGuess();
+  /** Скорость на экране: цифра меняется, только когда сдвиг заметен. */
+  private shownSpeed = 0;
+  private shownWish = 0;
   /** Надпись, которая сейчас на экране вместо картинки. */
   private missing: string | null = null;
   private width = 0;
@@ -70,19 +75,21 @@ export class PerceptionView {
   private focus = 0;
 
   /** onPick: щелчок по свободному месту, которое нашла сеть. */
-  constructor(canvas: HTMLCanvasElement, onPick: (slot: SeenSlot, thought: Thought) => void) {
+  constructor(canvas: HTMLCanvasElement, scene: SteadyScene, ground: GroundPicture, onPick: (slot: SeenSlot, thought: Thought) => void) {
     this.canvas = canvas;
+    this.scene = scene;
+    this.ground = ground;
     this.onPick = onPick;
     this.ctx = canvas.getContext('2d')!;
-    this.ground.width = VIEW.cols * SMOOTH;
-    this.ground.height = VIEW.rows * SMOOTH;
-    this.groundCtx = this.ground.getContext('2d')!;
-    this.image = this.groundCtx.createImageData(this.ground.width, this.ground.height);
     canvas.addEventListener('pointermove', (e) => {
       this.hover = this.slotAt(e.offsetX, e.offsetY);
+      this.stale = true;
       canvas.style.cursor = this.hover ? 'pointer' : '';
     });
-    canvas.addEventListener('pointerleave', () => (this.hover = null));
+    canvas.addEventListener('pointerleave', () => {
+      this.hover = null;
+      this.stale = true;
+    });
     canvas.addEventListener('pointerdown', (e) => {
       this.pick(e.offsetX, e.offsetY);
     });
@@ -90,20 +97,21 @@ export class PerceptionView {
 
   setLayers(layers: EyeLayers): void {
     this.layers = layers;
-    this.thought = null; // перерисовать даже на паузе
+    this.stale = true;
   }
 
   /** Щелчок по точке экрана. */
   pick(x: number, y: number): void {
     const slot = this.slotAt(x, y);
-    if (slot && this.thought) this.onPick(slot, this.thought);
+    // Место берём из последнего ответа сети, а не со сглаженной картинки.
+    if (slot) this.onPick(slot.seen as SeenSlot, slot.thought);
   }
 
-  private slotAt(x: number, y: number): SeenSlot | null {
+  private slotAt(x: number, y: number): Track | null {
     const [forward, right] = this.unproject(x, y);
-    let best: SeenSlot | null = null;
+    let best: Track | null = null;
     let bestDist = 1;
-    for (const s of this.thought ? this.scene.slots : []) {
+    for (const s of this.scene.thought && this.layers.slots ? this.scene.things.slots : []) {
       const [length, width] = SLOT_SIZE[s.parallel ? 'parallel' : 'across'];
       const df = forward - s.forward;
       const dr = right - s.right;
@@ -125,7 +133,7 @@ export class PerceptionView {
     this.focus = Math.min(height * 1.05, width * 1.25);
     this.canvas.width = Math.round(width * ratio);
     this.canvas.height = Math.round(height * ratio);
-    this.thought = null;
+    this.stale = true;
     this.missing = null;
     this.message('');
   }
@@ -134,43 +142,45 @@ export class PerceptionView {
   netDrives = true;
 
   /** missing: что написать, если показывать нечего. Возвращает true, если картинка изменилась. */
-  draw(thought: Thought | null, missing: string, overlay: ParkingOverlay | null, weave: WeaveOverlay | null = null): boolean {
+  draw(missing: string, overlay: ParkingOverlay | null, weave: WeaveOverlay | null = null): boolean {
     if (this.width < 1) return false;
-    if (!thought?.view) {
+    const { scene, layers } = this;
+    if (!scene.thought) {
       if (this.missing === missing) return false;
-      this.thought = null;
       this.message(missing);
       this.missing = missing;
       return true;
     }
-    if (thought === this.thought) return false; // сеть отвечает 10 раз в секунду, чаще рисовать незачем
-    this.thought = thought;
+    if (!scene.changed && !this.stale) return false;
+    this.stale = false;
     this.missing = null;
-    this.paintGround(thought.view);
-    this.scene = readScene(thought.view);
-    // Сеть ответила заново, а курсор мог не двигаться: ищем место рядом с прежним.
-    const { hover } = this;
-    if (hover) this.hover = this.scene.slots.find((s) => Math.hypot(s.forward - hover.forward, s.right - hover.right) < 1.5) ?? null;
+    const { cars, people, slots, lights } = scene.things;
+    if (this.hover && !slots.includes(this.hover)) this.hover = null;
 
-    const { layers } = this;
-    if (!layers.slots) this.scene.slots = [];
     this.clear();
     if (layers.ground) this.drawGround();
-    for (const s of this.scene.slots) this.drawSlot(s, s.parallel, s === this.hover ? 'hover' : 'free');
+    if (layers.slots) for (const s of slots) this.faded(s, () => this.drawSlot(s, s.parallel, s === this.hover ? 'hover' : 'free'));
     if (overlay) this.drawParking(overlay);
     else if (weave) this.drawWeave(weave);
-    else if (layers.path) this.drawPath(thought);
+    else if (layers.path) this.drawPath(scene.path.visible);
     // Дальние предметы рисуются первыми, ближние их перекрывают.
     const things = [
-      ...(layers.cars ? this.scene.cars : []).map((b) => ({ at: b.forward, draw: () => this.drawCar(b, SCREEN.car) })),
-      ...(layers.people ? this.scene.people : []).map((b) => ({ at: b.forward, draw: () => this.drawPerson(b) })),
-      ...(layers.lights ? this.scene.lights : []).map((b) => ({ at: b.forward, draw: () => this.drawLight(b) })),
+      ...(layers.cars ? cars : []).map((b) => ({ at: b.forward, draw: () => this.faded(b, () => this.drawCar(b, SCREEN.car)) })),
+      ...(layers.people ? people : []).map((b) => ({ at: b.forward, draw: () => this.faded(b, () => this.drawPerson(b)) })),
+      ...(layers.lights ? lights : []).map((b) => ({ at: b.forward, draw: () => this.faded(b, () => this.drawLight(b)) })),
       { at: 0, draw: () => this.drawCar({ forward: 0, right: 0, angle: 0, length: DEFAULT_VEHICLE.length, width: DEFAULT_VEHICLE.width }, COLORS.car) },
     ].sort((a, b) => b.at - a.at);
     for (const t of things) t.draw();
-    this.drawStatus(thought);
+    this.drawStatus(scene.readings);
     if (weave && !overlay) this.drawWeaveText(weave.state);
     return true;
+  }
+
+  private faded({ alpha, forward }: Track, draw: () => void): void {
+    if (forward < BEHIND) return;
+    this.ctx.globalAlpha = alpha;
+    draw();
+    this.ctx.globalAlpha = 1;
   }
 
   private clear(): void {
@@ -220,67 +230,38 @@ export class PerceptionView {
     return [f - EYE.back, ((x - this.width / 2) / this.focus) * depth];
   }
 
-  /** Превращает вероятности дороги и разметки в гладкую картинку сверху. */
-  private paintGround(view: Float32Array): void {
-    const { data, width, height } = this.image;
-    for (let y = 0, o = 0; y < height; y++) {
-      const v = clamp((y + 0.5) / SMOOTH - 0.5, 0, VIEW.rows - 1.001);
-      const r = Math.floor(v);
-      const fy = v - r;
-      // К дальнему краю картинка растворяется.
-      const fade = clamp(y / (height * 0.12), 0, 1);
-      for (let x = 0; x < width; x++, o += 4) {
-        const u = clamp((x + 0.5) / SMOOTH - 0.5, 0, VIEW.cols - 1.001);
-        const c = Math.floor(u);
-        const fx = u - c;
-        const i = r * VIEW.cols + c;
-        const mix = (k: number) =>
-          (view[k] * (1 - fx) + view[k + 1] * fx) * (1 - fy) + (view[k + VIEW.cols] * (1 - fx) + view[k + VIEW.cols + 1] * fx) * fy;
-        const road = mix(i);
-        const surface = smoothstep(0.42, 0.5, road);
-        const edge = surface * (1 - smoothstep(0.62, 0.78, road));
-        const mark = smoothstep(0.45, 0.65, mix(i + CELLS));
-        const light = Math.max(edge * 0.55, mark);
-        data[o] = 46 + light * 190;
-        data[o + 1] = 53 + light * 184;
-        data[o + 2] = 60 + light * 176;
-        data[o + 3] = 255 * fade * Math.max(surface, mark);
-      }
-    }
-    this.groundCtx.putImageData(this.image, 0, 0);
-  }
-
-  /** Кладёт картинку сверху на землю в перспективе, полосами по два пикселя. */
+  /** Кладёт картинку сверху на землю в перспективе, тонкими полосами. Они ложатся точно в пиксели и не перекрываются, иначе края дороги идут зубчиками. */
   private drawGround(): void {
-    const { ctx, ground } = this;
+    const { ctx } = this;
+    const ground = this.ground.canvas;
     const metersToPixels = ground.height / (VIEW.rows * VIEW.cell);
     const behind = VIEW.rows * VIEW.cell - VIEW.ahead;
     const top = Math.max(this.project(VIEW.ahead, 0)[1], 0);
-    for (let y = Math.floor(top); y < this.height; y += 2) {
-      const [forward] = this.unproject(0, y + 1);
+    const ratio = this.canvas.height / this.height;
+    const step = Math.max(Math.round(ratio), 1) / ratio;
+    for (let y = Math.floor(top / step) * step; y < this.height; y += step) {
+      const [forward] = this.unproject(0, y + step / 2);
       if (forward > VIEW.ahead || forward < -behind) continue;
       const row = clamp((VIEW.ahead - forward) * metersToPixels, 0, ground.height - 1);
       const left = this.project(forward, -VIEW.side)[0];
       const right = this.project(forward, VIEW.side)[0];
-      ctx.drawImage(ground, 0, row, ground.width, 1, left, y, right - left, 2.5);
+      ctx.drawImage(ground, 0, row, ground.width, 1, left, y, right - left, step);
     }
   }
 
   /** Куда сеть собирается ехать; длина по желаемой скорости. */
-  private drawPath({ steer, speed, targetSpeed, view }: Thought): void {
+  private drawPath(points: readonly PathPoint[]): void {
     const { ctx } = this;
-    const reach = targetSpeed * 2;
-    if (reach < 1 || !view) return;
     const left: Point[] = [];
     const right: Point[] = [];
-    for (const { forward: f, right: r, heading } of this.path.find(view, steer, speed, reach)) {
+    for (const { forward: f, right: r, heading } of points) {
       left.push(this.project(f + Math.sin(heading) * 0.7, r - Math.cos(heading) * 0.7));
       right.push(this.project(f - Math.sin(heading) * 0.7, r + Math.cos(heading) * 0.7));
     }
     if (left.length < 2) return;
     const fill = ctx.createLinearGradient(0, left[0][1], 0, left[left.length - 1][1]);
     fill.addColorStop(0, `rgb(${SCREEN.path} / 0.75)`);
-    fill.addColorStop(1, `rgb(${SCREEN.path} / 0.1)`);
+    fill.addColorStop(1, `rgb(${SCREEN.path} / 0)`);
     this.polygon([...left, ...right.reverse()], fill);
   }
 
@@ -375,13 +356,14 @@ export class PerceptionView {
   }
 
   /** Светофор висит там, где его видит сеть: стойка, корпус и три огня. */
-  private drawLight(b: SeenLight): void {
+  private drawLight(b: Track): void {
     const { ctx } = this;
     const [x, foot] = this.project(b.forward, b.right);
     const [, top] = this.project(b.forward, b.right, 4.5);
     const [, bottom] = this.project(b.forward, b.right, 2.3);
     const h = bottom - top;
     const w = h * 0.42;
+    ctx.globalAlpha = b.alpha;
     ctx.strokeStyle = '#5b646c';
     ctx.lineWidth = Math.max(h * 0.06, 1);
     ctx.beginPath();
@@ -395,12 +377,12 @@ export class PerceptionView {
     ctx.roundRect(x - w / 2, top, w, h, w * 0.25);
     ctx.fill();
     ctx.stroke();
-    (['red', 'yellow', 'green'] as const).forEach((name, k) => {
-      const on = name === b.color;
+    LIGHT_NAMES.forEach((name, k) => {
+      const on = b.lamps[k];
       ctx.fillStyle = LIGHTS[name];
-      ctx.globalAlpha = on ? 1 : 0.13;
+      ctx.globalAlpha = b.alpha * (0.13 + 0.87 * on);
       ctx.shadowColor = LIGHTS[name];
-      ctx.shadowBlur = on ? h * 0.35 : 0;
+      ctx.shadowBlur = on * h * 0.35;
       ctx.beginPath();
       ctx.arc(x, top + h * (0.19 + k * 0.31), h * 0.12, 0, Math.PI * 2);
       ctx.fill();
@@ -412,6 +394,7 @@ export class PerceptionView {
   private drawCar(b: Blob, color: string): void {
     const cos = Math.cos(b.angle);
     const sin = Math.sin(b.angle);
+    this.drawShadow(b);
     const ring = (length: number, width: number, up: number, shift = 0): Point[] =>
       [[1, -1], [1, 1], [-1, 1], [-1, -1]].map(([a, s]) => {
         const f = (a * length) / 2 + shift;
@@ -420,6 +403,21 @@ export class PerceptionView {
       });
     this.box(ring(b.length, b.width, 0.2), ring(b.length, b.width, 0.85), color);
     this.box(ring(b.length * 0.5, b.width * 0.82, 0.85, -0.15), ring(b.length * 0.4, b.width * 0.7, 1.4, -0.15), color, 0.55);
+  }
+
+  /** Мягкая тень под машиной: без неё она будто висит над дорогой. */
+  private drawShadow(b: Blob): void {
+    for (const [grow, alpha] of SHADOW) {
+      const points: Point[] = [];
+      for (let i = 0; i < 24; i++) {
+        const a = (i / 24) * Math.PI * 2;
+        // Прямоугольник с сильно скруглёнными углами.
+        const f = Math.sign(Math.cos(a)) * Math.sqrt(Math.abs(Math.cos(a))) * (b.length / 2 + grow);
+        const r = Math.sign(Math.sin(a)) * Math.sqrt(Math.abs(Math.sin(a))) * (b.width / 2 + grow);
+        points.push(this.project(b.forward + f * Math.cos(b.angle) - r * Math.sin(b.angle), b.right + f * Math.sin(b.angle) + r * Math.cos(b.angle)));
+      }
+      this.polygon(points, `rgb(0 0 0 / ${alpha})`);
+    }
   }
 
   private box(bottom: Point[], top: Point[], color: string, brightness = 1): void {
@@ -450,7 +448,7 @@ export class PerceptionView {
     ctx.fill();
   }
 
-  private drawStatus({ light, targetSpeed, speed, lane, left }: Thought): void {
+  private drawStatus({ light, targetSpeed, speed, lane, left }: Readings): void {
     const { ctx, width } = this;
     const small = width < 260;
     const x = width - (small ? 22 : 34);
@@ -460,12 +458,11 @@ export class PerceptionView {
     ctx.beginPath();
     ctx.roundRect(x - r * 1.6, top - r * 0.4, r * 3.2, r * 8.2, r * 0.9);
     ctx.fill();
-    for (let k = 1; k < 4; k++) {
-      const name = LIGHT_NAMES[k] as keyof typeof LIGHTS;
-      ctx.fillStyle = LIGHTS[name];
-      ctx.globalAlpha = 0.1 + 0.9 * clamp(light?.[k] ?? 0, 0, 1);
+    for (let k = 0; k < 3; k++) {
+      ctx.fillStyle = LIGHTS[LIGHT_NAMES[k]];
+      ctx.globalAlpha = 0.1 + 0.9 * light[k];
       ctx.beginPath();
-      ctx.arc(x, top + r * (1.1 + (k - 1) * 2.6), r, 0, Math.PI * 2);
+      ctx.arc(x, top + r * (1.1 + k * 2.6), r, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.globalAlpha = 1;
@@ -474,11 +471,12 @@ export class PerceptionView {
     ctx.textAlign = 'right';
     ctx.font = `600 ${small ? 15 : 24}px system-ui, sans-serif`;
     // Когда ведёт не сеть, крупно показываем настоящую скорость, а желание сети подписью.
-    const shown = this.netDrives ? targetSpeed : Math.abs(speed);
-    ctx.fillText(`${Math.round(shown * 3.6)} км/ч`, x + r * 1.6, top + r * 8.2 + (small ? 18 : 32));
+    this.shownSpeed = settled(this.shownSpeed, (this.netDrives ? targetSpeed : Math.abs(speed)) * 3.6);
+    this.shownWish = settled(this.shownWish, targetSpeed * 3.6);
+    ctx.fillText(`${this.shownSpeed} км/ч`, x + r * 1.6, top + r * 8.2 + (small ? 18 : 32));
     ctx.fillStyle = SCREEN.muted;
     ctx.font = `${small ? 11 : 13}px system-ui, sans-serif`;
-    ctx.fillText(this.netDrives ? 'хочет ехать' : `сеть ехала бы ${Math.round(targetSpeed * 3.6)}`, x + r * 1.6, top + r * 8.2 + (small ? 32 : 52));
+    ctx.fillText(this.netDrives ? 'хочет ехать' : `сеть ехала бы ${this.shownWish}`, x + r * 1.6, top + r * 8.2 + (small ? 32 : 52));
     // На маленьком экране эту строку закрыла бы подпись.
     if (lane !== null && !small) {
       const wish = lane > 0.6 !== left && Math.abs(lane - 0.5) > 0.1 ? (left ? 'хочет вправо' : 'хочет влево') : left ? 'левая полоса' : 'правая полоса';
@@ -497,9 +495,9 @@ export class PerceptionView {
   }
 }
 
-function smoothstep(lo: number, hi: number, v: number): number {
-  const t = clamp((v - lo) / (hi - lo), 0, 1);
-  return t * t * (3 - 2 * t);
+/** Округляет, но не даёт цифре мигать на границе двух значений. */
+function settled(shown: number, value: number): number {
+  return Math.abs(value - shown) > 0.8 ? Math.round(value) : shown;
 }
 
 function shade(hex: string, k: number): string {

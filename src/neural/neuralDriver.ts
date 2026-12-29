@@ -25,6 +25,8 @@ const FRONT_BYTES = SENSOR_FRAMES[0].width * SENSOR_FRAMES[0].height * 3;
 export interface Thought {
   /** Где была машина, когда сняли кадры: одометрия, чтобы не терять найденное место при движении. */
   pose: Pose;
+  /** Когда их сняли, с от начала поездки. */
+  at: number;
   steer: number;
   /** м/с */
   targetSpeed: number;
@@ -119,6 +121,7 @@ export class NeuralDriver {
     if (this.profile === 'rules' && speed < 0.6 && targetSpeed < 1.5) targetSpeed = 0;
     this.thought = {
       pose,
+      at: now,
       steer,
       targetSpeed,
       speed: actual,

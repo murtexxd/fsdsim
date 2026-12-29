@@ -43,6 +43,7 @@ export interface Values {
   seeSlots: boolean;
   seeLights: boolean;
   seePath: boolean;
+  smoothEyes: boolean;
 }
 
 const kmh = (speed: number) => Math.round((speed * 3.6) / 5) * 5;
@@ -77,6 +78,7 @@ export const DEFAULTS: Readonly<Values> = {
   seeSlots: true,
   seeLights: true,
   seePath: true,
+  smoothEyes: true,
 };
 
 /** Допустимые значения списков. По ним же проверяется то, что сохранил браузер. */
