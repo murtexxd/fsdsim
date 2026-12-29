@@ -6,8 +6,34 @@ import { BUILDINGS, CARS, COLORS, LIGHTS, PEDESTRIANS, pick, TREES } from '../re
 import type { Lidar } from '../sensors/lidar.ts';
 import type { City } from '../world/city.ts';
 import { crosswalkStripes, stopLines } from '../world/markings.ts';
+import type { Country } from '../world/country.ts';
 import { HIGHWAY } from '../world/highway.ts';
+import type { Line } from '../world/line.ts';
 import { ROAD } from '../world/roadNetwork.ts';
+
+interface CountryPicture {
+  roads: { path: Path2D; width: number }[];
+  median: Path2D;
+  paint: { path: Path2D; width: number; dash: number; gap: number }[];
+}
+
+const countryPictures = new WeakMap<Country, CountryPicture>();
+
+/** Линии загорода не меняются, поэтому готовятся один раз. Сверху то, что идёт по мосту. */
+function tracePaths(country: Country): CountryPicture {
+  const trace = (line: Line) => {
+    const path = new Path2D();
+    for (const { x, y } of line.points) path.lineTo(x, y);
+    return path;
+  };
+  const order = ['turn', 'ramp', 'autobahn', 'land'];
+  const sorted = [...country.ribbons].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
+  return {
+    roads: sorted.map((r) => ({ path: trace(r.line), width: r.left + r.right })),
+    median: trace(country.autobahn),
+    paint: country.stripes.map(({ line, width, dash, gap }) => ({ path: trace(line), width, dash, gap })),
+  };
+}
 
 /** 2D-карта, которая следит за машиной. Рисует только видимую часть города. */
 export class MapView {
@@ -134,9 +160,9 @@ export class MapView {
       center.y = pose.y;
     }
     // За край города карту не утащить.
-    const { min, max } = sim.city;
-    center.x = clamp(center.x, min, max);
-    center.y = clamp(center.y, min, max);
+    const { minX, minY, maxX, maxY } = sim.city.world;
+    center.x = clamp(center.x, minX, maxX);
+    center.y = clamp(center.y, minY, maxY);
     if (this.width < 1) return;
     const ratio = this.canvas.width / this.width;
     const w = this.width / scale;
@@ -274,6 +300,31 @@ export class MapView {
     ctx.stroke();
     ctx.setLineDash([]);
     if (roads.highway) this.drawHighway(size * pitch);
+    if (roads.country) this.drawCountry(roads.country);
+  }
+
+  private drawCountry(country: Country): void {
+    const { ctx } = this;
+    let picture = countryPictures.get(country);
+    if (!picture) countryPictures.set(country, (picture = tracePaths(country)));
+    ctx.lineCap = 'butt';
+    for (const { path, width } of picture.roads) {
+      ctx.strokeStyle = COLORS.asphalt;
+      ctx.lineWidth = width;
+      ctx.stroke(path);
+    }
+    ctx.strokeStyle = COLORS.barrier;
+    ctx.lineWidth = 0.6;
+    ctx.stroke(picture.median);
+    // Издалека штрихи сливаются, рисовать их незачем.
+    if (this.scale < 1.2) return;
+    ctx.strokeStyle = COLORS.marking;
+    for (const { path, width, dash, gap } of picture.paint) {
+      ctx.lineWidth = Math.max(width, 0.25);
+      ctx.setLineDash(dash ? [dash, gap] : []);
+      ctx.stroke(path);
+    }
+    ctx.setLineDash([]);
   }
 
   private drawHighway(side: number): void {

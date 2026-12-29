@@ -67,6 +67,9 @@ export interface Pose {
   heading: number;
   /** Угол передних колёс, рад. */
   steer: number;
+  /** Высота дороги под машиной, м, и подъём вдоль неё, рад. В городе везде ноль. */
+  z?: number;
+  slope?: number;
 }
 
 /** Во сколько раз на этой скорости (м/с) машина поворачивает слабее, чем стоят колёса: шины уводит. */
@@ -95,6 +98,8 @@ export class Vehicle {
   x = 0;
   y = 0;
   heading = 0;
+  z = 0;
+  slope = 0;
   /** Скорость вдоль кузова, м/с. */
   speed = 0;
   /** Скорость вбок, + вправо, м/с. */
@@ -121,7 +126,9 @@ export class Vehicle {
     this.params = params;
   }
 
-  place(x: number, y: number, heading: number): void {
+  place(x: number, y: number, heading: number, z = 0): void {
+    this.z = z;
+    this.slope = 0;
     this.x = x;
     this.y = y;
     this.heading = heading;
@@ -136,6 +143,8 @@ export class Vehicle {
     out.y = this.y;
     out.heading = this.heading;
     out.steer = this.steer;
+    out.z = this.z;
+    out.slope = this.slope;
     return out;
   }
 

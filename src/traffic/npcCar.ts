@@ -18,6 +18,8 @@ export class NpcCar implements RoadUser {
   prevX: number;
   prevY: number;
   prevHeading: number;
+  prevZ = 0;
+  prevSlope = 0;
   /** Сколько секунд стоит на месте. */
   idle = 0;
   wrongWayTime = 0;
@@ -41,8 +43,12 @@ export class NpcCar implements RoadUser {
     this.slalom = slalom;
     this.extendRoute();
     const p = roads.lanePoint(lane, offset);
-    this.vehicle.place(p.x, p.y, roads.laneHeading(lane, offset));
-    this.vehicle.speed = roads.isHighway(lane) ? 17 : 5;
+    this.vehicle.place(p.x, p.y, roads.laneHeading(lane, offset), p.z);
+    roads.settle(this.vehicle);
+    this.prevZ = this.vehicle.z;
+    this.prevSlope = this.vehicle.slope;
+    const kind = roads.strand(lane)?.kind;
+    this.vehicle.speed = kind === 'autobahn' ? 24 : kind === 'land' ? 15 : kind || roads.isHighway(lane) ? 13 + 4 * +!kind : 5;
     if (slalom && roads.isHighway(lane)) {
       this.inFlow = true;
       this.pace = rng.range(-1, 1);
@@ -73,6 +79,8 @@ export class NpcCar implements RoadUser {
     this.prevX = v.x;
     this.prevY = v.y;
     this.prevHeading = v.heading;
+    this.prevZ = v.z;
+    this.prevSlope = v.slope;
     // Решения разных машин разнесены по шагам, чтобы нагрузка была ровной.
     if ((stepIndex + this.id) % DECISION_STEPS === 0) {
       this.misbehave(violations);
@@ -80,6 +88,7 @@ export class NpcCar implements RoadUser {
       this.action = this.makeRoom(around) ?? this.pilot.drive(this, around);
     }
     v.step(this.action, true, DT);
+    this.route.roads.settle(v);
     this.route.project(v.x, v.y);
     if (this.route.remaining < 100) {
       this.extendRoute();
@@ -140,7 +149,7 @@ export class NpcCar implements RoadUser {
       pilot.ignoreLights = rng.chance(VIOLATION.redLight * violations);
     }
 
-    if (this.route.onHighway) {
+    if (this.route.onHighway || this.route.strand) {
       this.wrongWayTime = 0; // через отбойник на встречку не выехать, полосой управляет автопилот
       return;
     }

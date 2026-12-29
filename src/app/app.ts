@@ -142,6 +142,8 @@ export class App {
       { code: 'KeyX', label: 'X', about: 'Шашки', run: () => settings.set({ weaving: !settings.get('weaving') }) },
       { code: 'KeyV', label: 'V', about: 'Следующий вид', run: () => settings.set({ view: CHOICES.view[(CHOICES.view.indexOf(settings.get('view')) + 1) % CHOICES.view.length] }) },
       { code: 'KeyH', label: 'H', about: 'Поставить машину на шоссе', run: () => session.toHighway() },
+      { code: 'KeyB', label: 'B', about: 'Поставить машину на автобан', run: () => session.toCountry('autobahn') },
+      { code: 'KeyL', label: 'L', about: 'Поставить машину на Landstraße', run: () => session.toCountry('land') },
       { code: 'KeyR', label: 'R', about: 'Начать заново', run: () => session.reset() },
       { code: 'KeyP', label: 'P', about: 'Пауза', run: () => (session.paused = !session.paused) },
       { code: 'Escape', label: 'Esc', about: 'Закрыть верхнее окно', run: () => this.windows.closeTop() },

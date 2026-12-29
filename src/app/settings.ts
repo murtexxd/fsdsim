@@ -31,6 +31,7 @@ export interface Values {
   citySize: number;
   streets: 'curved' | 'grid';
   highway: boolean;
+  country: boolean;
 
   showMap: boolean;
   showEyes: boolean;
@@ -69,6 +70,7 @@ export const DEFAULTS: Readonly<Values> = {
   citySize: 7,
   streets: 'curved',
   highway: true,
+  country: true,
   showMap: true,
   showEyes: false,
   showGps: true,

@@ -12,6 +12,9 @@ import type { RoadUser, SlalomFlow, Surroundings, TrafficOptions, YieldZone } fr
 /** Дальше этого расстояния от нашей машины трафик не существует, м. */
 const RANGE = 170;
 const DESPAWN = 200;
+/** На автобане всё быстрее, поэтому машины нужны дальше. */
+const FAR_RANGE = 280;
+const FAR_DESPAWN = 330;
 const PEDESTRIAN_RADIUS = 0.3;
 /** Застрявшая машина исчезает: сначала те, что далеко, потом любые, с. */
 const STUCK_FAR = 40;
@@ -70,6 +73,7 @@ export class Traffic implements Surroundings {
   collideCars(): { impact: number } | null {
     const me = this.ego.vehicle;
     for (const { vehicle: v } of this.cars) {
+      if (Math.abs(v.z - me.z) > 2) continue;
       const hit = vehicleOverlap(me, v);
       if (!hit) continue;
       me.x += hit.nx * hit.depth;
@@ -97,8 +101,9 @@ export class Traffic implements Surroundings {
   }
 
   private repopulate(): void {
+    const despawn = this.ego.route.strand ? FAR_DESPAWN : DESPAWN;
     this.cars = this.cars.filter(
-      (c) => this.distance(c.vehicle) < DESPAWN && c.idle < (this.distance(c.vehicle) > 50 ? STUCK_FAR : STUCK_NEAR),
+      (c) => this.distance(c.vehicle) < despawn && c.idle < (this.distance(c.vehicle) > 50 ? STUCK_FAR : STUCK_NEAR),
     );
     this.pedestrians = this.pedestrians.filter((p) => this.distance(p) < DESPAWN);
     this.users = [this.ego, ...this.cars];
@@ -108,6 +113,10 @@ export class Traffic implements Surroundings {
   }
 
   private spawnCar(minDistance: number): void {
+    if (this.ego.route.strand) {
+      this.spawnFar(minDistance);
+      return;
+    }
     const { rng } = this;
     const { roads, options } = this.city;
     const { x, y } = this.highwayPoint(minDistance) ?? this.randomPoint(minDistance);
@@ -120,6 +129,20 @@ export class Traffic implements Surroundings {
     if (slalom && roads.isHighway(lane) && this.along(p.x, p.y) !== null) return;
     if (this.users.some(({ vehicle: v }) => Math.hypot(v.x - p.x, v.y - p.y) < 12)) return;
     const car = new NpcCar(this.nextId++, roads, lane, at, new Rng(rng.int(2 ** 31)), slalom, rng.chance(0.5));
+    this.cars.push(car);
+    this.users.push(car);
+  }
+
+  /** За городом: на автобане и Landstraßen вокруг нас. */
+  private spawnFar(minDistance: number): void {
+    const { rng } = this;
+    const { roads } = this.city;
+    const { x, y } = this.ego.vehicle;
+    const at = roads.country!.sample(rng, x, y, minDistance, FAR_RANGE);
+    if (!at) return;
+    const p = roads.lanePoint(at.lane, at.offset);
+    if (this.users.some(({ vehicle: v }) => Math.hypot(v.x - p.x, v.y - p.y) < 25)) return;
+    const car = new NpcCar(this.nextId++, roads, at.lane, at.offset, new Rng(rng.int(2 ** 31)));
     this.cars.push(car);
     this.users.push(car);
   }
@@ -185,6 +208,7 @@ export class Traffic implements Surroundings {
     const { rng } = this;
     const { size, pitch } = this.city.options;
     const { x, y } = this.randomPoint(minDistance);
+    if (this.ego.route.strand && this.distance({ x, y }) > RANGE) return; // мы далеко за городом
     const cell = (v: number) => clamp(Math.floor(v / pitch), 0, size - 1);
     if (this.city.blocks[cell(y) * size + cell(x)].cut || this.city.blocks[cell(y) * size + cell(x)].crossed) return;
     const p = new Pedestrian(this.city, cell(x), cell(y), new Rng(rng.int(2 ** 31)));

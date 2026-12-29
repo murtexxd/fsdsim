@@ -21,7 +21,16 @@ export const trafficPanel: Panel = ({ settings, session }) => {
     icon: 'traffic',
     content: [
       section('Сколько машин и людей', choice(settings, 'traffic', { none: 'Пусто', normal: 'Обычно', heavy: 'Плотно', slalom: 'Для шашек' }), flow, violations),
-      section('Шоссе', button('Поставить машину на шоссе', () => session.toHighway())),
+      section(
+        'Поставить машину',
+        h(
+          'div',
+          { className: 'row grow' },
+          button('На шоссе', () => session.toHighway()),
+          button('На автобан', () => session.toCountry('autobahn')),
+          button('На Landstraße', () => session.toCountry('land')),
+        ),
+      ),
       h('p', { className: 'note' }, 'Смена трафика начинает поездку заново.'),
     ],
   };

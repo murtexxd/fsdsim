@@ -60,6 +60,7 @@ export class GpsView {
         for (const line of roads.axisLines(n)) line.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
       }
     }
+    if (roads.country) for (const line of [roads.country.autobahn, ...roads.country.land, ...roads.country.strands.filter((s) => s.kind === 'ramp').map((s) => s.line)]) line.points.forEach((p, i) => i % 4 === 0 && (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
     ctx.stroke();
 
     // Та же линия, что на большой карте: от машины и до цели, без хвоста за ней.

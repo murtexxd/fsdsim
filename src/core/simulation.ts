@@ -28,6 +28,7 @@ export interface SimulationOptions {
 const EXTEND_WHEN_LEFT = 200;
 /** м/с: примерно с такой скоростью едет поток. */
 const HIGHWAY_START = 16;
+const AUTOBAHN_START = 25;
 const CORNERS = [
   [1, 1],
   [1, -1],
@@ -69,7 +70,8 @@ export class Simulation implements RoadUser {
   }
 
   /** Ставит машину на случайную полосу. Одинаковый seed даёт одинаковый старт, маршрут и трафик. */
-  reset(seed: number, highway = false): void {
+  reset(seed: number, place: boolean | 'autobahn' | 'land' = false): void {
+    const highway = place === true;
     const { roads } = this.city;
     this.destination = null;
     this.rng = new Rng(seed);
@@ -79,10 +81,18 @@ export class Simulation implements RoadUser {
 
     let offset = this.rng.range(12, roads.pitch - 25);
     if (roads.isHighway(lane) || roads.isCurved(lane)) offset = roads.clampOffset(lane, offset);
+    if (typeof place === 'string' && roads.country) {
+      const choice = roads.country.strands.filter((s) => s.kind === place && s.line.length > 250);
+      const strand = choice[this.rng.int(choice.length)];
+      lane = strand.id;
+      offset = this.rng.range(20, strand.line.length - 200);
+    }
     const p = roads.lanePoint(lane, offset);
-    this.vehicle.place(p.x, p.y, roads.laneHeading(lane, offset));
+    this.vehicle.place(p.x, p.y, roads.laneHeading(lane, offset), p.z);
+    roads.settle(this.vehicle);
     // На шоссе появляется на ходу, иначе её тут же догонял бы поток.
     if (roads.isHighway(lane)) this.vehicle.speed = HIGHWAY_START;
+    if (typeof place === 'string' && roads.country) this.vehicle.speed = place === 'autobahn' ? AUTOBAHN_START : HIGHWAY_START;
     this.steps = 0;
     this.collisions = 0;
     this.pedestriansHit = 0;
@@ -108,6 +118,7 @@ export class Simulation implements RoadUser {
     this.touching = hit;
     this.pedestriansHit += this.traffic.collidePedestrians();
     this.checkRedLight();
+    this.city.roads.settle(v);
 
     this.onRoad = this.city.isPaved(v.x, v.y);
     this.route.project(v.x, v.y);
@@ -137,7 +148,7 @@ export class Simulation implements RoadUser {
     const { x, y, heading } = this.vehicle;
     this.route.project(x, y);
     if (this.route.distance < 5 && Math.cos(heading - this.route.heading) > 0.5) return;
-    const { lane, offset } = this.city.roads.nearestLane(x, y, heading);
+    const { lane, offset } = this.city.roads.nearestLane(x, y, heading, this.vehicle.z);
     this.startRoute(lane, offset);
     this.navigator.update(this.gps, this.route);
   }
@@ -158,7 +169,7 @@ export class Simulation implements RoadUser {
 
   /** За сколько метров машина ещё успеет свернуть. */
   private get notice(): number {
-    return this.vehicle.speed ** 2 / 4 + (this.route.onHighway ? 40 : 8);
+    return this.vehicle.speed ** 2 / 4 + (this.route.onHighway || this.route.strand ? 40 : 8);
   }
 
   clearDestination(): void {
@@ -187,7 +198,7 @@ export class Simulation implements RoadUser {
     // Маршрут перестраивает навигатор, поэтому и решает он по GPS, а не по точным координатам.
     if (this.navigator.offRoute && this.steps % 60 === 0) {
       const { x, y, course } = this.gps;
-      const { lane, offset } = this.city.roads.nearestLane(x, y, course);
+      const { lane, offset } = this.city.roads.nearestLane(x, y, course, this.vehicle.z);
       this.startRoute(lane, offset);
       this.navigator.update(this.gps, this.route);
     }

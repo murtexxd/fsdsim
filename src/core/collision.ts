@@ -12,7 +12,7 @@ export function resolveCollisions(vehicle: Vehicle, grid: SpatialGrid): number {
   const hl = vehicle.params.length / 2;
   const hw = vehicle.params.width / 2;
   const radius = Math.hypot(hl, hw);
-  const { bounds, cellStart, cellItems } = grid;
+  const { bounds, levels, cellStart, cellItems } = grid;
 
   const c0 = grid.col(vehicle.x - radius);
   const c1 = grid.col(vehicle.x + radius);
@@ -28,7 +28,10 @@ export function resolveCollisions(vehicle: Vehicle, grid: SpatialGrid): number {
     for (let c = c0; c <= c1; c++) {
       const cell = r * grid.cols + c;
       for (let k = cellStart[cell]; k < cellStart[cell + 1]; k++) {
-        const o = cellItems[k] * 4;
+        const item = cellItems[k];
+        // Ограждение моста не мешает тем, кто едет под ним, и наоборот.
+        if (levels && (vehicle.z + 1.5 < levels[item * 2] || vehicle.z + 0.3 > levels[item * 2 + 1])) continue;
+        const o = item * 4;
         const hx = (bounds[o + 2] - bounds[o]) / 2;
         const hy = (bounds[o + 3] - bounds[o + 1]) / 2;
         const dx = vehicle.x - (bounds[o] + hx);

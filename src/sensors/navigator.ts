@@ -27,6 +27,9 @@ const ARC = { lateral: 4, brake: 2.5 };
 const OFF_ROUTE = 15;
 /** На дугах шоссе путь далеко отходит от линий сетки. */
 const OFF_HIGHWAY = 30;
+const OFF_AUTOBAHN = 26;
+/** За сколько метров до развилки за городом говорит, куда свернуть. В городе следующий перекрёсток всегда не дальше квартала. */
+const NOTICE = 72;
 
 /**
  * Обычный навигатор: знает сетку дорог, маршрут и неточный GPS.
@@ -45,6 +48,8 @@ export class Navigator {
   private x = 0;
   private y = 0;
   private route: Route | null = null;
+  /** Куда дорога пойдёт за развилкой, рад; null в городе: там по сетке. */
+  private after: number | null = null;
 
   update(gps: Gps, route: Route): void {
     this.x = gps.x;
@@ -54,8 +59,14 @@ export class Navigator {
       this.leg = 0;
     }
     const { lanes, roads } = route;
+    if (roads.country) while (this.leg < lanes.length - 1 && this.passed(gps, route)) this.leg++;
+    if (roads.country && (roads.strand(lanes[this.leg]) || roads.strand(lanes[this.leg + 1]))) {
+      this.guideFar(gps, route);
+      return;
+    }
+    this.after = null;
     const next = lanes[this.leg + 1];
-    if (next !== undefined) {
+    if (next !== undefined && !roads.country) {
       const p = locate(gps, route, next);
       if (p.along > 10 && Math.abs(p.side) < 12) this.leg++;
     }
@@ -73,11 +84,58 @@ export class Navigator {
     this.offRoute = here.off > limit && (after === undefined || locate(gps, route, after).off > limit);
   }
 
+  /** Проехали ли текущий участок. */
+  private passed(gps: Gps, route: Route): boolean {
+    const { lanes, roads } = route;
+    const next = lanes[this.leg + 1];
+    const p = locate(gps, route, next);
+    const strand = roads.strand(next);
+    const near = strand?.kind === 'autobahn' ? 18 : 12;
+    return p.along > (strand ? 1 : 10) && Math.abs(p.side) < near;
+  }
+
+  /** То же, что в городе, но по дорогам любой длины и формы: повороты только там, где правда надо свернуть. */
+  private guideFar(gps: Gps, route: Route): void {
+    const { lanes, roads } = route;
+    const here = locate(gps, route, lanes[this.leg]);
+    this.along = here.along;
+    this.heading = here.heading;
+    this.turn = TURN.straight;
+    this.distance = roads.laneLength(lanes[this.leg]) - here.along;
+    this.after = null;
+    // Поворот считается от середины перекрёстка, поэтому первые метры на нём он ещё впереди.
+    let start = -here.along;
+    for (let i = this.leg; i < lanes.length; start += roads.laneLength(lanes[i++])) {
+      const strand = roads.strand(lanes[i]);
+      const gate = i > this.leg && roads.laneStart(lanes[i]) >= 0 && (!strand || !roads.strand(lanes[i - 1]));
+      const middle = strand?.kind === 'turn' ? strand.line.length / 2 : strand ? 25 : 0;
+      if (!gate && (!strand || (strand.kind !== 'turn' && !strand.turn))) continue;
+      if (start + middle < -8) continue;
+      if (start > NOTICE) {
+        this.distance = start + middle;
+        return this.checkRoute(gps, route, here.off);
+      }
+      this.distance = start + (gate && strand ? -10 : middle);
+      this.turn = gate ? (roads.laneDir(lanes[i]) - roads.laneDir(lanes[i - 1]) + 4) % 4 : strand!.turn;
+      if (i === this.leg && strand && strand.kind === 'turn') this.heading = strand.line.at(0).heading;
+      this.after = strand?.kind === 'turn' ? strand.line.at(strand.line.length).heading : strand && !gate ? strand.line.at(Math.min(190, strand.line.length)).heading : null;
+      break;
+    }
+    this.checkRoute(gps, route, here.off);
+  }
+
+  private checkRoute(gps: Gps, { lanes, roads }: Route, off: number): void {
+    const limit = roads.strand(lanes[this.leg])?.kind === 'autobahn' ? OFF_AUTOBAHN : OFF_ROUTE;
+    const next = lanes[this.leg + 1];
+    this.offRoute = off > limit && (next === undefined || locate(gps, this.route!, next).off > limit);
+  }
+
   /** С какой скоростью можно ехать, чтобы вписаться в изгибы дороги впереди, м/с. На прямых не ограничивает. */
   bendSpeed(aggression = 0): number {
     if (!this.route) return Infinity;
     const { lanes, roads } = this.route;
     if (this.onHighway && roads.highway) return this.arcSpeed(roads.highway, aggression);
+    if (roads.strand(lanes[this.leg])) return this.farSpeed(aggression);
     let limit = Infinity;
     let leg = this.leg;
     let along = this.along;
@@ -88,6 +146,23 @@ export class Navigator {
       }
       const curvature = roads.curvatureAt(lanes[leg], along);
       if (curvature > 0.005) limit = Math.min(limit, Math.sqrt((BEND.lateral + 1.2 * aggression) / curvature + 2 * BEND.brake * d));
+    }
+    return limit;
+  }
+
+  /** За городом дороги быстрее, поэтому смотрит дальше. */
+  private farSpeed(aggression: number): number {
+    const { lanes, roads } = this.route!;
+    let limit = Infinity;
+    let { leg, along } = this;
+    for (let d = 0; d <= 180; d += 4, along += 4) {
+      while (along > roads.laneLength(lanes[leg])) {
+        along -= roads.laneLength(lanes[leg]);
+        if (lanes[++leg] === undefined) return limit;
+      }
+      const curvature = roads.curvatureAt(lanes[leg], along);
+      const lateral = roads.strand(lanes[leg])?.kind === 'turn' ? BEND.lateral : ARC.lateral - 0.8;
+      if (curvature > 0.002) limit = Math.min(limit, Math.sqrt((lateral + 1.2 * aggression) / curvature + 2 * BEND.brake * Math.max(d - 6, 0)));
     }
     return limit;
   }
@@ -127,7 +202,7 @@ export class Navigator {
   /** Заполняет входы в порядке NAV_INPUTS. */
   inputs(gps: Gps, out: Float32Array): Float32Array {
     const current = this.heading;
-    const next = current + (this.turn * Math.PI) / 2;
+    const next = this.after ?? current + (this.turn * Math.PI) / 2;
     out[0] = gps.speed / 15;
     out[1] = +(this.turn === TURN.straight);
     out[2] = +(this.turn === TURN.right);
@@ -146,6 +221,10 @@ export class Navigator {
 function locate(gps: Gps, { roads }: Route, lane: number): { along: number; side: number; off: number; heading: number } {
   const p = roads.locate(lane, gps.x, gps.y);
   // На внешней стороне шоссе полоса далеко от линии сетки, на остальных дорогах поправка нулевая.
+  if (roads.strand(lane)) {
+    const at = roads.strand(lane)!.line.locate(gps.x, gps.y);
+    return { along: at.s, side: at.side, off: at.off, heading: at.heading };
+  }
   const side = p.side - (roads.laneSide(lane) - ROAD.laneWidth / 2);
   return { along: p.along, side, off: Math.hypot(side, p.along - clamp(p.along, 0, roads.pitch)), heading: p.heading };
 }

@@ -42,7 +42,7 @@ export function drawTruth(sim: Simulation, out: Uint8Array, { cars, people } = l
       for (let y = -m.d / 2 + 0.05; y < m.d / 2; y += 0.25) put(m.x + x, m.y + y, LAYER.marking);
     }
   }
-  for (const m of [...turned, ...(city.roads.highway?.marks ?? [])]) {
+  for (const m of [...turned, ...(city.roads.highway?.marks ?? []), ...(city.roads.country?.marks ?? [])]) {
     if (Math.abs(m.x - me.x) > VIEW.ahead + 5 || Math.abs(m.y - me.y) > VIEW.ahead + 5) continue;
     const mc = Math.cos(m.turn ?? 0);
     const ms = Math.sin(m.turn ?? 0);

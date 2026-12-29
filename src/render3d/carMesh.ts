@@ -82,8 +82,8 @@ export class CarMesh {
     const forward = (pose.x - this.lastX) * Math.cos(pose.heading) + (pose.y - this.lastZ) * Math.sin(pose.heading);
     this.lastX = pose.x;
     this.lastZ = pose.y;
-    this.root.position.set(pose.x, 0, pose.y);
-    this.root.rotation.y = -pose.heading;
+    this.root.position.set(pose.x, pose.z ?? 0, pose.y);
+    this.root.rotation.set(0, -pose.heading, pose.slope ?? 0, 'YZX');
     for (const p of this.steered) p.rotation.y = -pose.steer;
     for (const w of this.wheels) w.rotation.z -= (forward / WHEEL_RADIUS) % (Math.PI * 2);
     this.root.updateMatrixWorld();

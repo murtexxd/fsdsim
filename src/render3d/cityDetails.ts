@@ -7,6 +7,7 @@ import { HIGHWAY } from '../world/highway.ts';
 import { ROAD } from '../world/roadNetwork.ts';
 import { BODIES, bodyFor, carShape, glassMaterial, paintMaterial, wheelSet } from './carShape.ts';
 import { instanced } from './cityMesh.ts';
+import { addCountryDetails } from './countryMesh.ts';
 import { Model } from './model.ts';
 import type { Nearby } from './nearby.ts';
 import { DETAIL_LAYER } from './surface.ts';
@@ -18,7 +19,7 @@ const STEEL = '#6f777d';
 const WINDOW = 2.6;
 const FLOOR = 3.2;
 
-interface Spot {
+export interface Spot {
   x: number;
   y: number;
   /** Куда повёрнут предмет: 0 вдоль +x, по часовой стрелке. */
@@ -31,7 +32,8 @@ interface Spot {
  */
 export function addDetails(near: Nearby, city: City): void {
   const rng = new Rng(city.options.seed ^ 0x5eed);
-  const put = <T>(range: number, geometry: THREE.BufferGeometry, items: T[], place: (item: T, m: THREE.Matrix4, c: THREE.Color) => void, material?: THREE.Material, shadow = false) => {
+  const { country } = city.roads;
+  const raw = <T>(range: number, geometry: THREE.BufferGeometry, items: T[], place: (item: T, m: THREE.Matrix4, c: THREE.Color) => void, material?: THREE.Material, shadow = false) => {
     const group = new THREE.Group();
     instanced(group, geometry, material ?? new THREE.MeshLambertMaterial({ vertexColors: true }), items, place, shadow, CHUNK);
     for (const mesh of [...group.children] as THREE.InstancedMesh[]) {
@@ -39,9 +41,17 @@ export function addDetails(near: Nearby, city: City): void {
       near.add(mesh, range);
     }
   };
+  // Там, где теперь идёт дорога за город, городские мелочи не ставим.
+  const put: Put = (range, geometry, items, ...rest) => {
+    const free = (item: unknown) => {
+      const { x, y } = item as { x?: number; y?: number };
+      return !country || x === undefined || y === undefined || x < country.bounds.minX - 80 || country.clearance(x, y) > 0.4;
+    };
+    raw(range, geometry, items.filter(free), ...rest);
+  };
   const stand = (s: Spot, m: THREE.Matrix4) => void m.makeRotationY(-s.heading).setPosition(s.x, 0, s.y);
 
-  const buildings = city.obstacles.filter((o) => o.kind === 'building');
+  const buildings = city.obstacles.filter((o) => o.kind === 'building' && o.maxX < city.max);
   addHouses(put, city, buildings);
 
   const { lamps, benches, bins } = streetSpots(city, rng);
@@ -63,9 +73,11 @@ export function addDetails(near: Nearby, city: City): void {
   addParkedCars(put, city);
   addStreetThings(put, city, streetSpots(city, new Rng(city.options.seed ^ 0xb05)), stand);
   addHighwayDetails(put, city, stand);
+  if (country) addCountryDetails(raw, city, country, stand);
 }
 
-type Put = <T>(range: number, geometry: THREE.BufferGeometry, items: T[], place: (item: T, m: THREE.Matrix4, c: THREE.Color) => void, material?: THREE.Material, shadow?: boolean) => void;
+export type StandingPlace = (s: Spot, m: THREE.Matrix4) => void;
+export type Put = <T>(range: number, geometry: THREE.BufferGeometry, items: T[], place: (item: T, m: THREE.Matrix4, c: THREE.Color) => void, material?: THREE.Material, shadow?: boolean) => void;
 
 const plain = () => new THREE.MeshLambertMaterial();
 
@@ -408,7 +420,7 @@ function addHighwayDetails(put: Put, city: City, stand: (s: Spot, m: THREE.Matri
   sign(back, 1.1, 1.1, 1.5, chevron(true));
 }
 
-function board(c: CanvasRenderingContext2D, color: string): void {
+export function board(c: CanvasRenderingContext2D, color: string): void {
   c.fillStyle = '#fff';
   c.fillRect(0, 0, 256, 128);
   c.fillStyle = color;
@@ -429,7 +441,7 @@ function arrow(c: CanvasRenderingContext2D): void {
   c.stroke();
 }
 
-function picture(aspect: number, draw: (ctx: CanvasRenderingContext2D) => void): THREE.CanvasTexture {
+export function picture(aspect: number, draw: (ctx: CanvasRenderingContext2D) => void): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 128 * aspect * 2;
   canvas.height = 256;

@@ -3,10 +3,12 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { Block, City, Obstacle, ObstacleKind } from '../world/city.ts';
 import { PARKED, type Bay } from '../world/parking.ts';
 import { HIGHWAY, type Rail } from '../world/highway.ts';
+import { LAND } from '../world/country.ts';
 import { DIR_X, DIR_Y, ROAD } from '../world/roadNetwork.ts';
 import { centerDashes, crosswalkStripes, parkingLines, stopLines, type Mark } from '../world/markings.ts';
 import { BUILDINGS, CARS, COLORS, pick, TREES } from '../render/palette.ts';
 import { curvedLand, WALK } from '../world/outline.ts';
+import { addCountryRoads } from './countryMesh.ts';
 import type { Nearby } from './nearby.ts';
 import { SENSOR_LAYER, surface } from './surface.ts';
 
@@ -24,6 +26,7 @@ export function buildCityMesh(city: City, near: Nearby): THREE.Group {
   addGround(group, city);
   addBlocks(group, city);
   addHighway(group, city);
+  if (city.roads.country) addCountryRoads(group, city.roads.country);
   addMarkings(group, city);
   addBuildings(group, byKind('building'));
   addTrees(group, byKind('tree'));
@@ -94,9 +97,9 @@ export function instanced<T>(
 
 function addGround(group: THREE.Group, city: City): void {
   const mid = (city.min + city.max) / 2;
-  const full = city.max - city.min;
-  const grass = new THREE.Mesh(flat(full + 1200, full + 1200), surface(COLORS.grass, 'grass'));
-  grass.position.set(mid, -0.12, mid);
+  const { minX, minY, maxX, maxY } = city.world;
+  const grass = new THREE.Mesh(flat(maxX - minX + 1200, maxY - minY + 1200), surface(COLORS.grass, 'grass'));
+  grass.position.set((minX + maxX) / 2, -0.12, (minY + maxY) / 2);
   const roads = city.options.size * city.options.pitch + ROAD.halfWidth * 2;
   const asphalt = new THREE.Mesh(flat(roads, roads), surface(COLORS.asphalt, 'asphalt'));
   asphalt.position.set(mid, 0, mid);
@@ -155,12 +158,17 @@ function addBlocks(group: THREE.Group, city: City): void {
 
   // Газон на месте убранных дорог; шире дороги, чтобы закрыть скругления кварталов.
   const { roads } = city;
-  const gaps = eachRoadSlot(city).filter(({ node, dir }) => !roads.hasRoad(node, dir));
+  const gaps = eachRoadSlot(city).filter(({ node, dir }) => !roads.hasArm(node, dir));
   const strip = new THREE.BoxGeometry(city.blockSize, 0.1, (ROAD.halfWidth + ROAD.cornerRadius) * 2);
   instanced(group, strip, surface(COLORS.grass, 'grass'), gaps, ({ x, y, dir }, m) => {
     if (dir === 1) m.makeRotationY(Math.PI / 2);
     m.setPosition(x, 0.05, y);
   });
+  // На выезде за город трава остаётся только по бокам дороги.
+  const exits = eachRoadSlot(city).filter(({ node, dir }) => !roads.hasRoad(node, dir) && roads.hasArm(node, dir));
+  const wide = ROAD.halfWidth + ROAD.cornerRadius - LAND.half;
+  const verges = exits.flatMap(({ x, y }) => [-1, 1].map((side) => ({ x, y: y + side * (LAND.half + wide / 2) })));
+  instanced(group, new THREE.BoxGeometry(city.blockSize, 0.1, wide), surface(COLORS.grass, 'grass'), verges, ({ x, y }, m) => void m.setPosition(x, 0.05, y));
 }
 
 /**
@@ -291,8 +299,9 @@ function eachRoadSlot(city: City): { node: number; dir: number; x: number; y: nu
 }
 
 function boxMatrix(o: Obstacle, m: THREE.Matrix4): void {
-  m.makeScale(o.maxX - o.minX, o.height, o.maxY - o.minY);
-  m.setPosition((o.minX + o.maxX) / 2, o.height / 2, (o.minY + o.maxY) / 2);
+  // Чуть уходит в землю: за городом трава лежит ниже дороги.
+  m.makeScale(o.maxX - o.minX, o.height + 0.15, o.maxY - o.minY);
+  m.setPosition((o.minX + o.maxX) / 2, (o.height - 0.15) / 2, (o.minY + o.maxY) / 2);
 }
 
 function addBuildings(group: THREE.Group, items: Obstacle[]): void {
@@ -309,7 +318,7 @@ function addTrees(group: THREE.Group, items: Obstacle[]): void {
   const center = (o: Obstacle) => [(o.minX + o.maxX) / 2, (o.minY + o.maxY) / 2] as const;
   const placeTrunk = (o: Obstacle, m: THREE.Matrix4) => {
     const [x, y] = center(o);
-    m.makeScale(1, o.height * 0.6, 1).setPosition(x, 0, y);
+    m.makeScale(1, o.height * 0.6, 1).setPosition(x, -0.15, y);
   };
   const placeCrown = (o: Obstacle, m: THREE.Matrix4, c: THREE.Color) => {
     const [x, y] = center(o);

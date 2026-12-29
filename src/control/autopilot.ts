@@ -3,6 +3,7 @@ import { toLocal } from '../core/obb.ts';
 import { DECISION_STEPS, DT, type Simulation } from '../core/simulation.ts';
 import { understeer, type Action } from '../core/vehicle.ts';
 import type { RoadUser, Surroundings } from '../traffic/types.ts';
+import { AUTOBAHN } from '../world/country.ts';
 import { HIGHWAY } from '../world/highway.ts';
 import { DIR_X, DIR_Y, ROAD } from '../world/roadNetwork.ts';
 import { TURN, type Junction } from '../world/route.ts';
@@ -69,6 +70,8 @@ export class Autopilot implements Controller {
   private readonly path = new Float64Array(MAX_SAMPLES * 2);
   private sampleStep = SAMPLE_STEP;
   private left = false;
+  /** Полоса автобана: 0 правая, 2 левая. */
+  private row = 0;
   private anchorX = Infinity;
   private anchorY = Infinity;
   private sinceChange = 10;
@@ -124,6 +127,7 @@ export class Autopilot implements Controller {
     this.attempts = 0;
     this.bias = 0;
     this.left = false;
+    this.row = 0;
     this.anchorX = this.anchorY = Infinity;
     this.sinceChange = 10;
     this.command = null;
@@ -185,7 +189,7 @@ export class Autopilot implements Controller {
   }
 
   private steerToRoute({ vehicle: v, route }: RoadUser): number {
-    const lookahead = 3.5 + Math.abs(v.speed) * (route.onHighway ? 0.55 : 0.35);
+    const lookahead = 3.5 + Math.abs(v.speed) * (route.onHighway || v.speed > 15 ? 0.55 : 0.35);
     this.pathPoint(route, lookahead, v.speed);
     const p = this.target;
     const dx = p.x - v.x;
@@ -210,8 +214,19 @@ export class Autopilot implements Controller {
     const { route, vehicle: me } = self;
     const { highway } = route.roads;
     this.plan.lane = -1;
+    const { strand } = route;
+    if (strand) {
+      this.left = false;
+      if (strand.kind === 'autobahn') this.chooseRow(self, around);
+      else {
+        this.row = 0;
+        this.bias = 0;
+      }
+      return;
+    }
     if (!highway || !route.onHighway) {
       this.left = false;
+      this.row = 0;
       if (self.id === 0) this.bias = 0; // в городе смещением машин трафика управляет NpcCar
       return;
     }
@@ -264,6 +279,121 @@ export class Autopilot implements Controller {
       this.sinceChange = 0;
     }
     this.bias = (this.command ?? this.left) ? -ROAD.laneWidth : 0;
+  }
+
+  /** Автобан: едет как можно правее, а медленных обгоняет только слева, и к своему съезду заранее уходит вправо. */
+  private chooseRow(self: RoadUser, around: Surroundings): void {
+    const { route, vehicle: me } = self;
+    this.sinceChange += DT * this.everySteps;
+    const wanted = this.freeSpeed(self);
+    const { aggression } = this.style;
+    const last = AUTOBAHN.lanes - 1;
+    const free = [true, true, true];
+    const flow = [wanted, wanted, wanted];
+    const { length } = route.roads.country!.autobahn;
+    for (const other of around.users) {
+      if (other.id === self.id) continue;
+      const gap = aheadOnAutobahn(self, other, length);
+      if (gap === null || Math.abs(gap) > 200) continue;
+      const v = other.vehicle;
+      const merging = other.route.strand!.kind === 'ramp';
+      // Кто перестраивается, занимает обе полосы. Кто разгоняется на въезде, скоро будет в правой.
+      const at = merging ? 0 : -other.route.lateral / AUTOBAHN.laneWidth;
+      for (let row = 0; row <= last; row++) {
+        if (Math.abs(at - row) > 0.65) continue;
+        const closing = Math.max(gap > 0 ? me.speed - v.speed : v.speed - me.speed, 0);
+        if (Math.abs(gap) < 11 - 2 * aggression + closing * (3.2 - 1.2 * aggression)) free[row] = false;
+        if (gap > 0) flow[row] = Math.min(flow[row], v.speed + Math.max(gap - 16, 0) / 7);
+      }
+    }
+    let row = this.row;
+    const exit = this.nextExit(self);
+    if (exit < 420 + 220 * row) {
+      if (row > 0 && free[row - 1]) row--;
+    } else if (this.sinceChange > 2.5 - aggression && me.speed > 12) {
+      if (row < last && flow[row] < wanted - 1.5 && flow[row + 1] > flow[row] + 1.5 && free[row + 1]) row++;
+      else if (row > 0 && flow[row - 1] > wanted - 1 && free[row - 1]) row--;
+    }
+    if (row !== this.row) {
+      this.row = row;
+      this.sinceChange = 0;
+    }
+    this.bias = -this.row * AUTOBAHN.laneWidth;
+  }
+
+  /** Метров до съезда с автобана, на который ведёт маршрут. */
+  private nextExit({ route }: RoadUser): number {
+    for (let i = route.lane + 1; i < route.lanes.length; i++) {
+      const kind = route.roads.strand(route.lanes[i])?.kind;
+      if (kind === 'ramp') return route.distanceTo(i);
+      if (kind !== 'autobahn') break;
+    }
+    return Infinity;
+  }
+
+  /** С какой скоростью едет по этой дороге, если никто не мешает. */
+  private freeSpeed(self: RoadUser): number {
+    const { route } = self;
+    const { cruiseSpeed, highwaySpeed } = this.manners;
+    const kind = route.strand?.kind;
+    if (kind === 'autobahn') return highwaySpeed * 1.28;
+    // По въезду разгоняется до скорости потока, на съезде скорость ограничит изгиб.
+    if (kind === 'ramp') return route.strand!.merge < Infinity && route.along > route.strand!.merge - 60 ? highwaySpeed * 1.15 : 20;
+    if (kind === 'land') {
+      const fast = Math.min(highwaySpeed * 0.88, 27);
+      // К городу подъезжает уже с городской скоростью: за мостом бывает очередь к светофору.
+      const left = route.strand!.line.length - route.along;
+      return route.strand!.next.length ? fast : Math.min(fast, Math.sqrt(cruiseSpeed ** 2 + 3 * Math.max(left - 45, 0)));
+    }
+    if (kind === 'turn' && route.strand!.turn === 0) return Math.min(highwaySpeed * 0.88, 27);
+    return route.onHighway ? highwaySpeed : cruiseSpeed;
+  }
+
+  /** Въезд на автобан: разгоняется и подстраивается под просвет, а если его нет, ждёт в конце полосы разгона. */
+  private rampLimit(self: RoadUser, around: Surroundings): number {
+    const { route, vehicle: me } = self;
+    const strand = route.strand;
+    if (!strand || strand.merge === Infinity || route.along < strand.merge - 40) return Infinity;
+    const { length } = route.roads.country!.autobahn;
+    const left = strand.line.length - route.along - 58;
+    if (left < -12) return Infinity; // уже перестраивается
+    let limit = Infinity;
+    for (const other of around.users) {
+      if (other.id === self.id || other.route.strand?.kind !== 'autobahn') continue;
+      const row = -other.route.lateral / AUTOBAHN.laneWidth;
+      if (row > 0.7) continue;
+      const gap = aheadOnAutobahn(self, other, length);
+      if (gap === null) continue;
+      const v = other.vehicle.speed;
+      if (gap > -10 - Math.max(v - me.speed, 0) * 3.2 && gap < 9 + Math.max(me.speed - v, 0) * 2) {
+        limit = Math.min(limit, this.stopSpeed(Math.max(left, 0)), gap > 4 ? Math.max(v - 2, 0) : Infinity);
+      }
+    }
+    return limit;
+  }
+
+  /** Перекрёсток без светофора: уступает тем, кто едет по главной или навстречу. */
+  private yieldLimit(self: RoadUser, around: Surroundings): number {
+    const { route } = self;
+    const { roads } = route;
+    if (!route.strand) return Infinity;
+    const next = roads.strand(route.lanes[route.lane + 1]);
+    if (!next?.yields.length) return Infinity;
+    const dist = route.distanceTo(route.lane + 1) - 2.6;
+    if (dist > 60 || dist < -1.5) return Infinity;
+    // Через обе полосы ехать дольше, чем вписаться в ближнюю.
+    const seconds = next.turn === TURN.left ? 5.6 : 4.6;
+    for (const other of around.users) {
+      if (other.id === self.id || !other.route.strand || !next.yields.includes(other.route.strand.id)) continue;
+      const theirs = other.route;
+      const passing = theirs.strand!.kind === 'turn';
+      const after = roads.strand(theirs.lanes[theirs.lane + 1]);
+      // Стоит и сам ждёт, чтобы повернуть налево.
+      if (!passing && after?.turn === TURN.left && other.vehicle.speed < 2) continue;
+      const left = theirs.strand!.line.length - theirs.along;
+      if (passing ? left > 6 : left < 9 + Math.max(other.vehicle.speed, 4) * seconds) return this.stopSpeed(dist);
+    }
+    return Infinity;
   }
 
   /** Продумывает шашку и выбирает по ней полосу. false, если шашковать не среди кого или скоро съезд. */
@@ -331,16 +461,17 @@ export class Autopilot implements Controller {
   }
 
   private planSpeed(self: RoadUser, around: Surroundings): number {
-    const { cruiseSpeed, highwaySpeed, brakeAccel } = this.manners;
+    const { brakeAccel } = this.manners;
     const { plan } = this;
     const fast = self.route.onHighway;
-    let limit = fast ? highwaySpeed : cruiseSpeed;
+    const far = self.route.strand !== null;
+    let limit = this.freeSpeed(self);
     this.bend = 0;
     this.arc = null;
     const lateralAccel = this.manners.lateralAccel + (fast ? 1 : 0);
-    this.sampleStep = fast ? clamp(self.vehicle.speed * 0.16, SAMPLE_STEP, HIGHWAY_STEP) : SAMPLE_STEP;
-    self.route.scanCurvature(this.weave ? 240 : fast ? 160 : 30, (dist, curvature) => {
-      if (curvature < 0.01) return;
+    this.sampleStep = fast || far ? clamp(self.vehicle.speed * 0.16, SAMPLE_STEP, HIGHWAY_STEP) : SAMPLE_STEP;
+    self.route.scanCurvature(this.weave ? 240 : far ? 220 : fast ? 160 : 30, (dist, curvature) => {
+      if (curvature < (far ? 0.002 : 0.01)) return;
       if (this.arc && dist - this.arc.to < 15) {
         this.arc.to = dist;
         this.arc.curvature = Math.max(this.arc.curvature, curvature);
@@ -355,7 +486,7 @@ export class Autopilot implements Controller {
     if (this.weave) limit = Math.min(limit, Math.max(self.vehicle.speed + this.weave.accel * (this.weave.accel > 0 ? 1.2 : this.weave.safe ? 0.2 : 0.35), 0));
     limit = Math.min(limit, this.cutIn);
     const free = limit;
-    const light = Math.min(this.lightLimit(self, around), this.mergeLimit(self, around));
+    const light = Math.min(this.lightLimit(self, around), this.mergeLimit(self, around), this.yieldLimit(self, around), this.rampLimit(self, around));
     this.samplePath(self);
     const car = this.carLimit(self, around);
     const pedestrian = this.pedestrianLimit(self, around);
@@ -402,7 +533,7 @@ export class Autopilot implements Controller {
   private mergeLimit(self: RoadUser, around: Surroundings): number {
     const { roads } = self.route;
     const junction = self.route.nextJunction();
-    if (!roads.highway || !junction || self.route.onHighway || !roads.onHighway(junction.node)) return Infinity;
+    if (!roads.highway || !junction || junction.node < 0 || self.route.onHighway || !roads.onHighway(junction.node)) return Infinity;
     const dist = junction.s - STOP_MARGIN - self.route.s;
     if (dist > 40 || dist < -1) return Infinity;
     const gate = roads.highway.locate(roads.nodeX(junction.node), roads.nodeY(junction.node)).s;
@@ -485,15 +616,18 @@ export class Autopilot implements Controller {
     const headway = this.weave ? me.speed * (braking ? 0.12 : 0) : 0;
     const brake = this.weave ? WEAVE_BRAKE : this.manners.brakeAccel;
     let limit = Infinity;
+    const ahead = self.route.strand ? self.route.lanes.slice(self.route.lane, self.route.lane + 4) : [];
     for (const other of around.users) {
       if (other.id === self.id || (this.weave?.safe && this.seen.has(other.id))) continue;
       const v = other.vehicle;
+      // Едет по мосту над нами или под ним. Очередь у съезда с моста тоже ниже нас, но она на нашей дороге.
+      if (Math.abs(v.z - me.z) > 2.2 && !ahead.includes(other.route.lanes[other.route.lane])) continue;
       const range = 9 + MAX_SAMPLES * this.sampleStep;
       if (Math.abs(v.x - me.x) > range || Math.abs(v.y - me.y) > range) continue;
       const angle = Math.abs(wrapAngle(v.heading - me.heading));
       // Машину, едущую наперерез, учитываем с запасом вперёд. Между собой уступает только одна.
       // По шоссе едем по главной: уступают нам.
-      const crossing = !self.route.onHighway && angle > 0.6 && angle < 2.5 && (self.id === 0 || (other.id !== 0 && self.id > other.id));
+      const crossing = !self.route.onHighway && !self.route.strand && angle > 0.6 && angle < 2.5 && (self.id === 0 || (other.id !== 0 && self.id > other.id));
       const front = v.params.length / 2 + 0.3 + (crossing ? Math.max(v.speed, 0) * 1.2 : 0);
       const side = (v.params.width + me.params.width) / 2 + SIDE_MARGIN;
       for (let i = 0; i < MAX_SAMPLES; i++) {
@@ -538,4 +672,20 @@ export class Autopilot implements Controller {
     }
     return limit;
   }
+}
+
+/** Сколько метров по автобану до другой машины, + впереди. null, если она не на нашей стороне. */
+function aheadOnAutobahn(self: RoadUser, other: RoadUser, length: number): number | null {
+  const place = ({ route }: RoadUser) => {
+    const { strand } = route;
+    if (!strand?.flow) return null;
+    if (strand.kind === 'autobahn') return strand.flow.at + route.along;
+    // Въезд меряем от места, где он вливается; до полосы разгона он ещё не на автобане.
+    return route.along > strand.merge - 40 ? strand.flow.at - (strand.line.length - route.along) : null;
+  };
+  const a = place(self);
+  const b = place(other);
+  if (a === null || b === null || self.route.strand!.flow!.way !== other.route.strand!.flow!.way) return null;
+  const gap = (((b - a) % length) + length) % length;
+  return gap > length / 2 ? gap - length : gap;
 }

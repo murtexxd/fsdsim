@@ -43,6 +43,7 @@ export class TrafficMesh {
   private readonly lamps: THREE.InstancedMesh;
   private readonly m = new THREE.Matrix4();
   private readonly frame = new THREE.Matrix4();
+  private readonly tilt = new THREE.Euler();
   private readonly color = new THREE.Color();
 
   constructor() {
@@ -114,8 +115,9 @@ export class TrafficMesh {
     const counts = this.fineCars.map(() => 0);
     traffic.cars.slice(0, MAX_CARS).forEach((car, i) => {
       const v = car.vehicle;
-      frame.makeRotationY(-lerpAngle(car.prevHeading, v.heading, alpha));
-      frame.setPosition(lerp(car.prevX, v.x, alpha), 0, lerp(car.prevY, v.y, alpha));
+      this.tilt.set(0, -lerpAngle(car.prevHeading, v.heading, alpha), lerp(car.prevSlope, v.slope, alpha), 'YZX');
+      frame.makeRotationFromEuler(this.tilt);
+      frame.setPosition(lerp(car.prevX, v.x, alpha), lerp(car.prevZ, v.z, alpha), lerp(car.prevY, v.y, alpha));
       for (const { mesh, local } of this.carParts) mesh.setMatrixAt(i, m.multiplyMatrices(frame, local));
       this.body.mesh.setColorAt(i, color.set(pick(CARS, car.tint)));
       const near = Math.hypot(v.x - centerX, v.y - centerY) < CAR_RANGE;

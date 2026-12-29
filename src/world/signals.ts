@@ -28,7 +28,7 @@ export class Signals {
   }
 
   has(node: number): boolean {
-    return this.roads.degree(node) >= 3 && !this.roads.onHighway(node);
+    return node >= 0 && this.roads.degree(node) >= 3 && !this.roads.onHighway(node);
   }
 
   /** Перекрёстки со светофорами в квадрате вокруг точки. */
@@ -61,7 +61,7 @@ export class Signals {
     if (!this.has(node)) return [];
     const out: SignalHead[] = [];
     for (let dir = 0; dir < 4; dir++) {
-      if (!this.roads.hasRoad(node, (dir + 2) % 4)) continue;
+      if (!this.roads.hasArm(node, (dir + 2) % 4)) continue;
       for (const along of [-JUNCTION.pole, JUNCTION.pole]) {
         out.push({
           x: this.roads.nodeX(node) + DIR_X[dir] * along - DIR_Y[dir] * JUNCTION.pole,

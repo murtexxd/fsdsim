@@ -1,5 +1,6 @@
 import { Rng } from '../core/math.ts';
 import { PARKED, Parking } from './parking.ts';
+import type { Country } from './country.ts';
 import { HIGHWAY, type Highway } from './highway.ts';
 import { ROAD, RoadNetwork } from './roadNetwork.ts';
 import { Signals } from './signals.ts';
@@ -9,6 +10,8 @@ export type ObstacleKind = 'building' | 'tree' | 'wall' | 'pole' | 'parked' | 'b
 
 export interface Obstacle {
   kind: ObstacleKind;
+  /** На какой высоте стоит, м. */
+  base?: number;
   minX: number;
   minY: number;
   maxX: number;
@@ -40,9 +43,11 @@ export interface CityOptions {
   highway: boolean;
   /** Кроме прямых улиц есть дуги, змейки и диагонали. */
   curves: boolean;
+  /** Загород к востоку: автобан, две Landstraßen и развязки. */
+  country: boolean;
 }
 
-export const DEFAULT_CITY: CityOptions = { seed: 1, size: 7, pitch: 70, prune: 0.12, parkChance: 0.12, highway: false, curves: false };
+export const DEFAULT_CITY: CityOptions = { seed: 1, size: 7, pitch: 70, prune: 0.12, parkChance: 0.12, highway: false, curves: false, country: false };
 
 /** Полоса газона за крайней дорогой, м. */
 const RIM = 12;
@@ -68,9 +73,18 @@ export interface City {
   /** Центры кварталов; сторона квартала blockSize. */
   blocks: Block[];
   blockSize: number;
-  /** Габариты внутри стен. */
+  /** Габариты самого города. */
   min: number;
   max: number;
+  /** Габариты всего мира внутри стен, вместе с загородом. */
+  world: World;
+}
+
+export interface World {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
 }
 
 export function generateCity(overrides: Partial<CityOptions> = {}): City {
@@ -79,6 +93,7 @@ export function generateCity(overrides: Partial<CityOptions> = {}): City {
   const rng = new Rng(options.seed);
   const roads = new RoadNetwork(size + 1, size + 1, pitch);
   if (options.highway) roads.addHighway();
+  if (options.country) roads.addCountry();
   // Свой генератор: без изгибов город с тем же номером остаётся прежним.
   const curveRng = new Rng(options.seed ^ 0x2c1b3c6d);
   if (options.curves) roads.addCorners(curveRng);
@@ -109,23 +124,101 @@ export function generateCity(overrides: Partial<CityOptions> = {}): City {
   const min = -edge - RIM;
   const max = size * pitch + edge + RIM;
   if (roads.highway) addRoadside(obstacles, roads.highway, rng);
-  addWalls(obstacles, min, max);
+  const { country } = roads;
+  const world: World = { minX: min, minY: min, maxX: max, maxY: max };
+  if (country) {
+    world.minY = Math.min(min, country.bounds.minY);
+    world.maxX = country.bounds.maxX;
+    world.maxY = Math.max(max, country.bounds.maxY);
+    const clear = obstacles.filter((o) => country.clearance((o.minX + o.maxX) / 2, (o.minY + o.maxY) / 2) > (o.kind === 'tree' ? 1.5 : 4));
+    obstacles.length = 0;
+    for (const o of clear) obstacles.push(o);
+    addCountryside(obstacles, country, max, new Rng(options.seed ^ 0x51ab7e));
+  }
+  addWalls(obstacles, world);
   const signals = new Signals(roads);
   addPoles(obstacles, signals, roads.nodeCount);
 
   const gridOf = (items: Obstacle[]) => {
     const bounds = new Float32Array(items.length * 4);
-    items.forEach((o, i) => bounds.set([o.minX, o.minY, o.maxX, o.maxY], i * 4));
-    return new SpatialGrid(bounds, min - 1, min - 1, max + 1, max + 1);
+    const levels = country && new Float32Array(items.length * 2);
+    items.forEach((o, i) => {
+      bounds.set([o.minX, o.minY, o.maxX, o.maxY], i * 4);
+      levels?.set([o.base ?? 0, (o.base ?? 0) + o.height], i * 2);
+    });
+    return new SpatialGrid(bounds, world.minX - 1, world.minY - 1, world.maxX + 1, world.maxY + 1, 20, levels);
   };
   const sight = gridOf(obstacles);
   const parking = new Parking(roads, size, options.seed);
   addParkedCars(obstacles, parking);
   if (roads.highway) addRails(obstacles, roads.highway);
+  if (country) addCountryRails(obstacles, country);
   const grid = gridOf(obstacles);
   const isPaved = (x: number, y: number) => roads.isOnRoad(x, y) || parking.contains(x, y);
-  return { options, roads, signals, obstacles, grid, sight, parking, isPaved, blocks, blockSize, min, max };
+  return { options, roads, signals, obstacles, grid, sight, parking, isPaved, blocks, blockSize, min, max, world };
 }
+
+/** Рощи, деревья у дорог и хутора за городом. from: где кончается город. */
+function addCountryside(out: Obstacle[], country: Country, from: number, rng: Rng): void {
+  const { minY, maxX, maxY } = country.bounds;
+  const tree = (x: number, y: number, room: number) => {
+    if (x < from + 4 || x > maxX - 4 || y < minY + 4 || y > maxY - 4 || country.clearance(x, y) < room) return;
+    out.push({ kind: 'tree', ...box(x, y, 0.8, 0.8), height: rng.range(5, 11), tint: rng.next() });
+  };
+  for (let i = 0; i < 34; i++) {
+    const x = rng.range(from, maxX);
+    const y = rng.range(minY, maxY);
+    const size = rng.range(18, 60);
+    for (let k = 0; k < size * 0.7; k++) {
+      const a = rng.range(0, Math.PI * 2);
+      const r = Math.sqrt(rng.next()) * size;
+      tree(x + Math.cos(a) * r, y + Math.sin(a) * r, 7);
+    }
+  }
+  // Аллея вдоль Landstraße.
+  for (const line of country.land) {
+    for (let s = 90; s < line.length - 90; s += rng.range(14, 30)) {
+      const p = line.at(s);
+      const side = (rng.chance(0.5) ? 1 : -1) * rng.range(10.5, 13);
+      if (p.z < 0.1) tree(p.x - Math.sin(p.heading) * side, p.y + Math.cos(p.heading) * side, 4.5);
+    }
+  }
+  // Хутора: несколько домов в стороне от дороги.
+  const [main, second] = country.land;
+  for (const [line, share, way] of [[main, 0.36, 1], [main, 0.47, -1], [main, 0.55, 1], [second, 0.35, 1], [second, 0.66, -1]] as const) {
+    for (let i = 0; i < 5; i++) {
+      const p = line.at(line.length * share + (i - 2) * 24);
+      const side = way * rng.range(20, 34);
+      const x = p.x - Math.sin(p.heading) * side;
+      const y = p.y + Math.cos(p.heading) * side;
+      const w = rng.range(9, 13);
+      const d = rng.range(8, 12);
+      if (country.clearance(x, y) < 11) continue;
+      out.push({ kind: 'building', ...box(x, y, w, d), height: rng.range(4.5, 8), tint: rng.next() });
+    }
+  }
+  const houses = out.filter((o) => o.kind === 'building' && o.minX > from);
+  for (let i = out.length - 1; i >= 0; i--) {
+    const { kind, minX, maxX: right, minY: top, maxY: bottom } = out[i];
+    if (kind === 'tree' && houses.some((h) => minX < h.maxX + 2 && right > h.minX - 2 && top < h.maxY + 2 && bottom > h.minY - 2)) out.splice(i, 1);
+  }
+}
+
+function addCountryRails(out: Obstacle[], country: Country): void {
+  for (const { x, y, z, heading, length, kind } of country.rails) {
+    const thick = kind === 'median' ? 0.5 : 0.3;
+    const w = Math.abs(Math.cos(heading)) * length;
+    const d = Math.abs(Math.sin(heading)) * length;
+    const parts = Math.min(w, d) > 0.35 ? Math.ceil(Math.min(w, d) / 0.35) : 1;
+    // Низкую насыпь не проехать насквозь, а под высоким мостом свободно.
+    const base = z > 2.4 ? z - 0.3 : 0;
+    for (let i = 0; i < parts; i++) {
+      const a = ((i + 0.5) / parts - 0.5) * length;
+      out.push({ kind: 'barrier', ...box(x + Math.cos(heading) * a, y + Math.sin(heading) * a, w / parts + thick, d / parts + thick), height: z - base + 0.8, base, tint: 0 });
+    }
+  }
+}
+
 
 function addBuildings(out: Obstacle[], block: Block, blockSize: number, rng: Rng): void {
   const usable = blockSize - SETBACK * 2;
@@ -230,14 +323,16 @@ function addRails(out: Obstacle[], highway: Highway): void {
   }
 }
 
-function addWalls(out: Obstacle[], min: number, max: number): void {
-  const mid = (min + max) / 2;
-  const len = max - min;
+function addWalls(out: Obstacle[], { minX, minY, maxX, maxY }: World): void {
+  const midX = (minX + maxX) / 2;
+  const midY = (minY + maxY) / 2;
+  const wide = maxX - minX;
+  const deep = maxY - minY;
   const rects: [number, number, number, number][] = [
-    [mid, min, len, 1],
-    [mid, max, len, 1],
-    [min, mid, 1, len],
-    [max, mid, 1, len],
+    [midX, minY, wide, 1],
+    [midX, maxY, wide, 1],
+    [minX, midY, 1, deep],
+    [maxX, midY, 1, deep],
   ];
   for (const [x, y, w, d] of rects) out.push({ kind: 'wall', ...box(x, y, w, d), height: 1.4, tint: 0 });
 }

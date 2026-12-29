@@ -1,5 +1,7 @@
 import { clamp, type Rng, type Vec2 } from '../core/math.ts';
 import { bendAt, randomBend, randomCorner, type Bend, type Corner } from './curves.ts';
+import type { Vehicle } from '../core/vehicle.ts';
+import { Country, GATE_ROWS, type Strand } from './country.ts';
 import { CORNER_INSET, HIGHWAY, Highway } from './highway.ts';
 
 /** Размеры дорог, м. */
@@ -32,6 +34,8 @@ export class RoadNetwork {
   readonly pitch: number;
   /** Шоссе по краю города или null. */
   highway: Highway | null = null;
+  /** Загород с автобаном или null. Его полосы нумеруются после городских. */
+  country: Country | null = null;
   /** Изогнутые улицы: ключ node * 4 + dir, где dir 0 или 1. */
   private readonly bends = new Map<number, Bend>();
   /** Плавные углы: first это направление первой улицы, вторая на четверть оборота правее. */
@@ -65,6 +69,68 @@ export class RoadNetwork {
 
   nodeY(node: number): number {
     return Math.floor(node / this.cols) * this.pitch;
+  }
+
+  /** Всего номеров полос, вместе с загородными. */
+  get laneCount(): number {
+    return this.nodeCount * 4 + (this.country?.strands.length ?? 0);
+  }
+
+  /** Строит загород к востоку от города. Дорога туда идёт с двух перекрёстков, над шоссе по мосту. Вызывать после addHighway и до addCorners. */
+  addCountry(): void {
+    const ring = this.highway !== null;
+    const col = this.cols - (ring ? 2 : 1);
+    // Каждый третий ряд занят съездом с шоссе, номера 1, 4, 7... всегда свободны.
+    const row = Math.max(Math.floor(((this.rows - 1) / 2 - GATE_ROWS / 2 - 1) / 3) * 3 + 1, 1);
+    const edge = (this.cols - 1) * this.pitch;
+    this.country = new Country(this.nodeCount * 4, edge, row * this.pitch, GATE_ROWS * this.pitch, [this.node(col, row), this.node(col, row + GATE_ROWS)], col * this.pitch, ring);
+  }
+
+  /** Загородная полоса или null, если это обычная городская. */
+  strand(lane: number): Strand | null {
+    return lane < this.nodeCount * 4 ? null : (this.country?.strand(lane) ?? null);
+  }
+
+  private gate(node: number) {
+    return this.country?.gates.find((g) => g.node === node) ?? null;
+  }
+
+  /** Выходит ли из перекрёстка дорога в эту сторону, хотя бы и за город. */
+  hasArm(node: number, dir: number): boolean {
+    return this.hasRoad(node, dir) || (dir === 0 && this.gate(node) !== null);
+  }
+
+  laneLength(lane: number): number {
+    return this.strand(lane)?.line.length ?? this.pitch;
+  }
+
+  /** Направление по сетке, 0..3. Загородная полоса у города идёт вдоль x. */
+  laneDir(lane: number): number {
+    if (lane < this.nodeCount * 4) return lane & 3;
+    return this.country!.gates.some((g) => g.in === lane) ? 2 : 0;
+  }
+
+  /** Перекрёсток города, с которого начинается полоса, или -1. */
+  laneStart(lane: number): number {
+    if (lane < this.nodeCount * 4) return lane >> 2;
+    return this.country!.gates.find((g) => g.out === lane)?.node ?? -1;
+  }
+
+  /** Высота дороги. now: прежняя высота, по ней ясно, на мосту машина или под ним. */
+  heightAt(x: number, y: number, now: number): number {
+    return this.country?.heightAt(x, y, now) ?? 0;
+  }
+
+  /** Ставит машину на высоту дороги под ней. */
+  settle(v: Vehicle): void {
+    if (!this.country || (v.z === 0 && v.x < this.country.bounds.minX - this.pitch)) return;
+    const reach = v.params.wheelbase / 2;
+    const cos = Math.cos(v.heading) * reach;
+    const sin = Math.sin(v.heading) * reach;
+    const front = this.heightAt(v.x + cos, v.y + sin, v.z);
+    const back = this.heightAt(v.x - cos, v.y - sin, v.z);
+    v.z = (front + back) / 2;
+    v.slope = Math.atan2(front - back, reach * 2);
   }
 
   hasRoad(node: number, dir: number): boolean {
@@ -103,6 +169,7 @@ export class RoadNetwork {
     for (const n of nodes) {
       const degree = this.degree(n);
       if (degree > 2 && left <= 0) break;
+      if (this.gate(n)) continue;
       const around = [0, 1, 2, 3].map((d) => this.neighbor(n, d));
       if (around.some((m, d) => m >= 0 && (this.corners.has(m) || (this.onHighway(m) && this.hasRoad(n, d))))) continue;
       for (const first of rng.shuffle([0, 1, 2, 3])) {
@@ -161,6 +228,7 @@ export class RoadNetwork {
 
   /** Изогнут ли участок или один из его концов. */
   isCurved(lane: number): boolean {
+    if (this.strand(lane)) return true;
     return this.bendOf(lane) !== null || this.corners.has(lane >> 2) || this.corners.has(this.laneEnd(lane));
   }
 
@@ -272,6 +340,8 @@ export class RoadNetwork {
 
   /** Насколько круто изгибается участок в этом месте, 1/м. На обычных улицах, перекрёстках и шоссе 0. */
   curvatureAt(lane: number, along: number): number {
+    const strand = this.strand(lane);
+    if (strand) return strand.line.curvatureAt(along);
     for (const [node, far] of [[lane >> 2, along], [this.laneEnd(lane), this.pitch - along]] as const) {
       const shape = this.corners.get(node)?.shape;
       if (shape && far < shape.inset) return 1 / shape.radius;
@@ -290,6 +360,11 @@ export class RoadNetwork {
 
   /** Положение точки относительно оси участка: метры вдоль, вправо и направление дороги. past: уже на другой половине плавного угла. */
   locate(lane: number, x: number, y: number): { along: number; side: number; heading: number; past: boolean } {
+    const strand = this.strand(lane);
+    if (strand) {
+      const { s, side, heading } = strand.line.locate(x, y);
+      return { along: s, side, heading, past: false };
+    }
     const n = lane >> 2;
     const d = lane & 3;
     const dx = x - this.nodeX(n);
@@ -334,7 +409,7 @@ export class RoadNetwork {
   }
 
   isHighway(lane: number): boolean {
-    return this.kinds[lane] !== STREET;
+    return (this.kinds[lane] ?? STREET) !== STREET;
   }
 
   /** Внешняя сторона шоссе: съездов с неё нет. */
@@ -344,7 +419,7 @@ export class RoadNetwork {
 
   /** Перекрёсток на шоссе: без светофора и перехода. */
   onHighway(node: number): boolean {
-    return this.isHighway(node * 4) || this.isHighway(node * 4 + 1) || this.isHighway(node * 4 + 2) || this.isHighway(node * 4 + 3);
+    return node >= 0 && (this.isHighway(node * 4) || this.isHighway(node * 4 + 1) || this.isHighway(node * 4 + 2) || this.isHighway(node * 4 + 3));
   }
 
   isHighwayCorner(node: number): boolean {
@@ -363,6 +438,8 @@ export class RoadNetwork {
 
   /** Подходящее место на полосе, чтобы поставить машину: не на перекрёстке и не на дуге. */
   clampOffset(lane: number, offset: number): number {
+    const strand = this.strand(lane);
+    if (strand) return clamp(offset, 0, Math.max(strand.line.length - 5, 0));
     const from = this.inset(lane >> 2) + 2;
     return clamp(offset, from, Math.max(from, this.pitch - this.inset(this.laneEnd(lane)) - 12));
   }
@@ -385,10 +462,17 @@ export class RoadNetwork {
 
   /** Куда можно поехать с конца полосы, без разворота. */
   nextLanes(lane: number): number[] {
+    const strand = this.strand(lane);
+    if (strand) {
+      const home = this.country!.gates.find((g) => g.in === lane);
+      return home ? [1, 2, 3].filter((d) => this.hasRoad(home.node, d)).map((d) => home.node * 4 + d) : strand.next;
+    }
     const end = this.laneEnd(lane);
     const back = ((lane & 3) + 2) % 4;
     const out: number[] = [];
     for (let d = 0; d < 4; d++) if (d !== back && this.hasRoad(end, d) && this.canTurn(lane, end * 4 + d)) out.push(end * 4 + d);
+    const gate = this.gate(end);
+    if (gate) out.push(gate.out);
     return out;
   }
 
@@ -402,11 +486,15 @@ export class RoadNetwork {
 
   /** Направление движения по полосе в этом месте. */
   laneHeading(lane: number, offset: number): number {
+    const strand = this.strand(lane);
+    if (strand) return strand.line.at(offset).heading;
     return this.isCurved(lane) ? this.axisAt(lane, offset).heading : ((lane & 3) * Math.PI) / 2;
   }
 
   /** Точка на оси полосы в offset метрах от её начального перекрёстка. */
-  lanePoint(lane: number, offset: number): Vec2 {
+  lanePoint(lane: number, offset: number): Vec2 & { z?: number } {
+    const strand = this.strand(lane);
+    if (strand) return strand.line.at(offset);
     const n = lane >> 2;
     const d = lane & 3;
     const side = this.laneSide(lane);
@@ -421,7 +509,9 @@ export class RoadNetwork {
   }
 
   /** Ближайшая полоса, направление которой лучше совпадает с курсом. */
-  nearestLane(x: number, y: number, heading: number): { lane: number; offset: number } {
+  nearestLane(x: number, y: number, heading: number, z = 0): { lane: number; offset: number } {
+    const far = this.outside(x, y, z) && this.country!.nearest(x, y, heading, z);
+    if (far) return far;
     const n = this.nearestNode(x, y);
     const dx = x - this.nodeX(n);
     const dy = y - this.nodeY(n);
@@ -451,7 +541,17 @@ export class RoadNetwork {
     return best;
   }
 
+  /** Ближе ли точка к загородной дороге, чем к городской. */
+  private outside(x: number, y: number, z: number): boolean {
+    if (!this.country) return false;
+    if (this.highway?.contains(x, y)) return z > 1.5;
+    if (x > this.country.bounds.minX + (this.highway ? HIGHWAY.shift + HIGHWAY.halfWidth : ROAD.halfWidth)) return true;
+    // Начало дороги за город лежит на пустом месте сетки.
+    return this.country.gates.some((g) => Math.abs(y - this.nodeY(g.node)) < 7 && x > this.nodeX(g.node) + ROAD.turnInset && x < this.nodeX(g.node) + this.pitch);
+  }
+
   isOnRoad(x: number, y: number): boolean {
+    if (this.country?.contains(x, y)) return true;
     if (this.highway?.contains(x, y)) return true;
     const n = this.nearestNode(x, y);
     const dx = x - this.nodeX(n);
@@ -466,7 +566,7 @@ export class RoadNetwork {
     if (highX && highY) return false; // на углу шоссе срезает квартал дугой
     if (this.corners.has(n)) return this.nearCorner(n, x, y);
     if (ax <= half && ay <= half) return !this.isHighwayCorner(n);
-    const roadX = this.hasRoad(n, dirX);
+    const roadX = this.hasArm(n, dirX);
     const roadY = this.hasRoad(n, dirY);
     for (const [road, dir] of [[roadX, dirX], [roadY, dirY]] as const) {
       if (!road || !this.isCurved(n * 4 + dir)) continue;
@@ -528,7 +628,7 @@ export class RoadNetwork {
   degree(node: number): number {
     let k = 0;
     for (let d = 0; d < 4; d++) k += this.links[node * 4 + d];
-    return k;
+    return k + +(this.gate(node) !== null);
   }
 
   private setRoad(lane: number, value: 0 | 1): void {

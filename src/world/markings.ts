@@ -35,7 +35,7 @@ export function stopLines(roads: RoadNetwork, signals: Signals, node?: number): 
 export function centerDashes(roads: RoadNetwork, node?: number): Mark[] {
   const out: Mark[] = [];
   forEachArm(roads, node, (n, dir) => {
-    if (dir > 1 || roads.isHighway(n * 4 + dir)) return; // каждый участок учитываем один раз
+    if (dir > 1 || !roads.hasRoad(n, dir) || roads.isHighway(n * 4 + dir)) return; // каждый участок учитываем один раз
     const lane = n * 4 + dir;
     const end = roads.pitch - roads.inset(roads.laneEnd(lane)) - 1;
     for (let d = roads.inset(n) + 2.25; d <= end; d += 6) {
@@ -69,7 +69,7 @@ export function parkingLines(parking: Parking): Mark[] {
 
 function forEachArm(roads: RoadNetwork, node: number | undefined, fn: (node: number, dir: number) => void): void {
   for (let n = node ?? 0; n < (node === undefined ? roads.nodeCount : node + 1); n++) {
-    for (let dir = 0; dir < 4; dir++) if (roads.hasRoad(n, dir)) fn(n, dir);
+    for (let dir = 0; dir < 4; dir++) if (roads.hasArm(n, dir)) fn(n, dir);
   }
 }
 

@@ -102,7 +102,7 @@ export class Session {
       // Шашки умеет только автопилот, поэтому руль сразу переходит к нему.
       if (this.autopilot.weaving && this.driver !== 'autopilot') this.setDriver('autopilot');
     });
-    settings.on(['citySeed', 'citySize', 'streets', 'highway', 'violations', 'traffic'], () => this.rebuildCity());
+    settings.on(['citySeed', 'citySize', 'streets', 'highway', 'country', 'violations', 'traffic'], () => this.rebuildCity());
   }
 
   get style(): DrivingStyle {
@@ -151,12 +151,12 @@ export class Session {
     this.reset();
   }
 
-  /** highway: поставить машину сразу на шоссе. */
-  reset(highway = false): void {
+  /** place: поставить машину сразу на шоссе (true) или на дорогу за городом. */
+  reset(place: boolean | 'autobahn' | 'land' = false): void {
     this.trip.cancel(this.sim);
     if (this.driver === 'parking') this.setDriver(this.home);
     // С внешней стороны шоссе съездов нет: оттуда к метке не доехать.
-    do this.sim.reset(this.seed++, highway || Boolean(this.trafficOptions().slalom));
+    do this.sim.reset(this.seed++, place || Boolean(this.trafficOptions().slalom));
     while (this.sim.city.roads.isTrapped(this.sim.route.lanes[0]));
     this.recorder.nextEpisode();
     this.drivers[this.driver]?.reset();
@@ -172,6 +172,11 @@ export class Session {
   toHighway(): void {
     this.settings.set({ highway: true });
     this.reset(true);
+  }
+
+  toCountry(place: 'autobahn' | 'land'): void {
+    this.settings.set({ country: true });
+    this.reset(place);
   }
 
   /** Выбор человека. Пока идёт манёвр парковки, новый водитель ждёт его конца. */
@@ -213,8 +218,8 @@ export class Session {
   /** Щелчок по карте: метка, поездка туда и парковка рядом. */
   goTo(point: Vec2): void {
     if (this.busy) return;
-    const { min, max } = this.sim.city;
-    const target = { x: clamp(point.x, min, max), y: clamp(point.y, min, max) };
+    const { minX, minY, maxX, maxY } = this.sim.city.world;
+    const target = { x: clamp(point.x, minX, maxX), y: clamp(point.y, minY, maxY) };
     const parked = this.driver === 'parking' && this.parking.state !== 'idle' && this.parking.state !== 'left';
     this.trip.start(this.sim, target, parked);
   }
@@ -250,6 +255,8 @@ export class Session {
     out.y = lerp(a.y, b.y, t);
     out.heading = lerpAngle(a.heading, b.heading, t);
     out.steer = lerp(a.steer, b.steer, t);
+    out.z = lerp(a.z ?? 0, b.z ?? 0, t);
+    out.slope = lerp(a.slope ?? 0, b.slope ?? 0, t);
     return t;
   }
 
@@ -359,7 +366,7 @@ export class Session {
 
   private createSimulation(): Simulation {
     const { settings: s } = this;
-    const city = generateCity({ seed: s.get('citySeed'), size: s.get('citySize'), highway: s.get('highway'), curves: s.get('streets') === 'curved' });
+    const city = generateCity({ seed: s.get('citySeed'), size: s.get('citySize'), highway: s.get('highway'), country: s.get('country'), curves: s.get('streets') === 'curved' });
     return new Simulation(city, { traffic: this.trafficOptions() });
   }
 

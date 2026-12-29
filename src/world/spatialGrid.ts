@@ -7,6 +7,8 @@ import { clamp } from '../core/math.ts';
 export class SpatialGrid {
   /** По 4 числа на объект: minX, minY, maxX, maxY. */
   readonly bounds: Float32Array;
+  /** По 2 числа на объект: низ и верх. null, если всё стоит на земле. */
+  readonly levels: Float32Array | null;
   readonly cols: number;
   readonly rows: number;
   /** Объекты ячейки i лежат в cellItems[cellStart[i] .. cellStart[i + 1]). */
@@ -16,7 +18,8 @@ export class SpatialGrid {
   private readonly originY: number;
   private readonly cell: number;
 
-  constructor(bounds: Float32Array, minX: number, minY: number, maxX: number, maxY: number, cell = 20) {
+  constructor(bounds: Float32Array, minX: number, minY: number, maxX: number, maxY: number, cell = 20, levels: Float32Array | null = null) {
+    this.levels = levels;
     this.bounds = bounds;
     this.originX = minX;
     this.originY = minY;

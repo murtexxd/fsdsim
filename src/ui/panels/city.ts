@@ -26,6 +26,7 @@ export const cityPanel: Panel = ({ settings }) => {
         choice(settings, 'citySize', { 7: '7×7', 15: '15×15', 40: '40×40' }, 'Размер, кварталов'),
         choice(settings, 'streets', { curved: 'Разные', grid: 'Ровная сетка' }, 'Улицы'),
         toggle(settings, 'highway', 'Шоссе вокруг города'),
+        toggle(settings, 'country', 'Автобан и Landstraßen'),
       ),
       h('p', { className: 'note' }, 'Любое изменение строит город заново.'),
     ],

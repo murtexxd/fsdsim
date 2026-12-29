@@ -271,8 +271,9 @@ export class SceneView {
     this.yaw += wrapAngle(pose.heading - this.yaw) * (1 - Math.exp(-dt * 4));
     const a = this.yaw + this.orbit;
     const d = this.distance;
-    this.chase.position.set(pose.x - Math.cos(a) * d, 1.2 + d * 0.42, pose.y - Math.sin(a) * d);
-    this.chase.lookAt(pose.x + Math.cos(a) * 3, 1.2, pose.y + Math.sin(a) * 3);
+    const z = pose.z ?? 0;
+    this.chase.position.set(pose.x - Math.cos(a) * d, z + 1.2 + d * 0.42, pose.y - Math.sin(a) * d);
+    this.chase.lookAt(pose.x + Math.cos(a) * 3, z + 1.2, pose.y + Math.sin(a) * 3);
     this.chase.aspect = main.width / main.height;
     this.chase.updateProjectionMatrix();
   }
@@ -280,8 +281,10 @@ export class SceneView {
   private updateOverlay(sim: Simulation, lidar: Lidar, pose: Pose): void {
     const m = new THREE.Matrix4();
     let n = 0;
+    let z = pose.z ?? 0;
     sim.route.forEachAhead(100, (x, y) => {
-      if (n < MAX_DOTS) this.dots.setMatrixAt(n++, m.makeTranslation(x, 0.08, y));
+      z = sim.city.roads.heightAt(x, y, z);
+      if (n < MAX_DOTS) this.dots.setMatrixAt(n++, m.makeTranslation(x, z + 0.08, y));
     });
     this.dots.count = n;
     this.dots.instanceMatrix.needsUpdate = true;
@@ -292,8 +295,8 @@ export class SceneView {
     for (let i = 0; i < lidar.rays; i++) {
       const a = pose.heading + lidar.angle(i);
       const d = lidar.distances[i];
-      position.setXYZ(i * 2, pose.x, 0.7, pose.y);
-      position.setXYZ(i * 2 + 1, pose.x + Math.cos(a) * d, 0.7, pose.y + Math.sin(a) * d);
+      position.setXYZ(i * 2, pose.x, (pose.z ?? 0) + 0.7, pose.y);
+      position.setXYZ(i * 2 + 1, pose.x + Math.cos(a) * d, (pose.z ?? 0) + 0.7, pose.y + Math.sin(a) * d);
     }
     position.needsUpdate = true;
   }
