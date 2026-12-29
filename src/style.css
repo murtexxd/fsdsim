@@ -294,6 +294,90 @@ body[data-view='2d'] #map-tools {
   display: grid;
 }
 
+/* Что получает сеть. Сверху место под переключатель, снизу под приборы. */
+
+#net-input {
+  position: absolute;
+  inset: 0;
+  display: none;
+  grid-template-columns: minmax(0, 2fr) minmax(236px, 1fr);
+  gap: var(--gap);
+  padding: 52px var(--gap) 72px;
+  overflow: auto;
+  background: #101316;
+  cursor: default;
+}
+
+body[data-view='net'][data-eyes='input'] #net-input {
+  display: grid;
+}
+
+#net-frames {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-content: start;
+  gap: var(--gap);
+}
+
+#net-frames .frame {
+  aspect-ratio: 16 / 9;
+}
+
+#net-frames .front {
+  grid-column: 1 / -1;
+}
+
+/* Пиксели сети видны как есть, браузер их не размывает. */
+#net-frames canvas {
+  image-rendering: pixelated;
+}
+
+#net-side {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+  min-height: 0;
+}
+
+#net-side figure {
+  flex: 0 0 auto;
+  aspect-ratio: 4 / 3;
+}
+
+#net-numbers p {
+  margin: 4px 0 8px;
+  color: var(--muted);
+}
+
+#net-numbers dl {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 3px 10px;
+  margin: 0;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+#net-numbers dt {
+  color: var(--muted);
+}
+
+#net-numbers dd {
+  margin: 0;
+  text-align: right;
+}
+
+#net-numbers .raw {
+  color: var(--muted);
+  white-space: pre;
+}
+
+#net-input .missing {
+  grid-column: 1 / -1;
+  place-self: center;
+  color: var(--muted);
+}
+
 /* Приборы */
 
 #hud {

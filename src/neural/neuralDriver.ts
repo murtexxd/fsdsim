@@ -23,6 +23,8 @@ const CLEAR_SECONDS = 1.3;
 const FRONT_BYTES = SENSOR_FRAMES[0].width * SENSOR_FRAMES[0].height * 3;
 
 export interface Thought {
+  /** Всё, что сеть получила на вход: кадры и числа. */
+  inputs: Inputs;
   /** Где была машина, когда сняли кадры: одометрия, чтобы не терять найденное место при движении. */
   pose: Pose;
   /** Когда их сняли, с от начала поездки. */
@@ -125,6 +127,7 @@ export class NeuralDriver {
     // Стоит и хочет ползти: значит, ждёт. Иначе по чуть-чуть въехала бы в машину впереди или за стоп-линию.
     if (this.profile === 'rules' && speed < 0.6 && targetSpeed < 1.5) targetSpeed = 0;
     this.thought = {
+      inputs,
       pose,
       at: now,
       steer,

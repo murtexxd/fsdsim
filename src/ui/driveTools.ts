@@ -12,6 +12,7 @@ export class DriveTools {
   private readonly stage: Stage;
   private readonly root = byId('drive-tools');
   private readonly hint = h('p', { role: 'status' });
+  private readonly eyes: HTMLElement;
   private readonly entry: HTMLElement;
   private readonly leave: HTMLButtonElement;
   private readonly cancel: HTMLButtonElement;
@@ -22,10 +23,11 @@ export class DriveTools {
     this.settings = settings;
     this.session = session;
     this.stage = stage;
+    this.eyes = choice(settings, 'eyes', { scene: 'Что она поняла', input: 'Что она видит' });
     this.entry = choice(settings, 'entry', { tail: 'Парковаться задом', nose: 'Передом' });
     this.leave = button('Выехать', () => session.parking.leave());
     this.cancel = button('Убрать метку', () => session.cancelTrip());
-    this.root.append(this.hint, h('div', { className: 'row' }, this.entry, this.leave, this.cancel));
+    this.root.append(this.eyes, this.hint, h('div', { className: 'row' }, this.entry, this.leave, this.cancel));
 
     const tool = (name: IconName, title: string, run: () => void) => h('button', { type: 'button', className: 'icon-button', title, onclick: run }, icon(name));
     this.locate = tool('locate', 'Вернуться к машине', () => stage.bigMap.recenter());
@@ -49,7 +51,11 @@ export class DriveTools {
     const view = this.settings.get('view');
     const parks = session.driver === 'parking' || trip.active;
     this.root.hidden = view === '3d' && !parks && !trip.message;
-    this.entry.hidden = view === '3d' && !parks;
+    this.eyes.hidden = view !== 'net';
+    // На кадрах сети щёлкать не по чему, поэтому без дела подсказка их не закрывает.
+    const frames = view === 'net' && this.settings.get('eyes') === 'input';
+    this.hint.hidden = frames && !parks && !trip.message;
+    this.entry.hidden = (view === '3d' || frames) && !parks;
     this.leave.hidden = !session.canLeave;
     this.cancel.hidden = !trip.active;
     const idle = session.driver === 'parking' ? session.parking.message : view === '2d' ? 'Щёлкни, куда ехать. Карту можно таскать мышью' : 'Щёлкни по месту P, чтобы припарковаться';

@@ -18,7 +18,7 @@ function answer(at: number, pose: Pose, car: { forward: number; right: number } 
     view[k] = +(Math.abs(right) < 6);
     if (car && Math.abs(forward - car.forward) < 2.2 && Math.abs(right - car.right) < 1) view[CELLS * 2 + k] = 1;
   }
-  return { pose: { ...pose }, at, steer: 0, targetSpeed: 10, speed: 10, view, light: null, lane: null, left: false };
+  return { inputs: {}, pose: { ...pose }, at, steer: 0, targetSpeed: 10, speed: 10, view, light: null, lane: null, left: false };
 }
 
 /** Едем вперёд со скоростью speed. car(t) место машины в городе. Возвращает, где она видна в каждом кадре. */

@@ -12,6 +12,7 @@ import { CAMERA_IDS, type CameraId } from '../render3d/cameraRig.ts';
 import { SceneView, type Rect } from '../render3d/sceneView.ts';
 import { Lidar } from '../sensors/lidar.ts';
 import { byId } from '../ui/dom.ts';
+import { NetInput } from '../ui/netInput.ts';
 import type { Session } from './session.ts';
 import type { Settings } from './settings.ts';
 
@@ -32,6 +33,9 @@ export class Stage {
   private readonly main = byId('main-view');
   private readonly lidar = new Lidar();
   private readonly gps = new GpsView(byId<HTMLCanvasElement>('gps-map'));
+  /** Кадры и числа, которые получает сеть, и рядом тот же навигатор. */
+  private readonly netInput = new NetInput();
+  private readonly netGps = new GpsView(byId<HTMLCanvasElement>('net-gps'));
   /** Спокойная картина того, что видит сеть, одна на все её экраны. */
   private readonly steady = new SteadyScene();
   private readonly ground = new GroundPicture();
@@ -78,13 +82,13 @@ export class Stage {
       byId('side').hidden = byId('screens').hidden && !show.cameras;
     });
     settings.bind(['showDetails'], () => document.body.classList.toggle('details', settings.get('showDetails')));
-    settings.bind(['view'], () => (document.body.dataset.view = settings.get('view')));
+    settings.bind(['view', 'eyes'], () => Object.assign(document.body.dataset, { view: settings.get('view'), eyes: settings.get('eyes') }));
 
     this.bindMain();
     const observer = new ResizeObserver(() => this.layout());
-    for (const el of [document.body, this.main, byId('screens'), byId('cameras'), ...document.querySelectorAll('#screens figure')]) observer.observe(el);
+    for (const el of [document.body, this.main, byId('screens'), byId('cameras'), byId('net-gps'), ...document.querySelectorAll('#screens figure')]) observer.observe(el);
     this.layout();
-    settings.on(['view'], () => this.layout()); // спрятанный холст не знал своего размера
+    settings.on(['view', 'eyes'], () => this.layout()); // спрятанный холст не знал своего размера
   }
 
   /** Видно ли сейчас хоть где-то, что думает сеть. */
@@ -118,7 +122,10 @@ export class Stage {
     const parking = own ? session.parkingOverlay(this.steady.pose) : null;
     const weave = own ? this.steadyWeave(session, dt) : null;
     for (const v of this.eyes) v.netDrives = session.neural !== null;
-    if (view === 'net') this.bigEyes.draw(missing, parking, weave);
+    if (view === 'net' && this.settings.get('eyes') === 'input') {
+      this.netInput.draw(thought, eyes ? 'Жду первые кадры' : missing);
+      this.netGps.draw(sim);
+    } else if (view === 'net') this.bigEyes.draw(missing, parking, weave);
     if (inside && this.dashEyes.draw(missing, parking, weave)) this.scene.refreshScreen();
     this.miniEyes.draw(missing, parking, weave);
   }
@@ -177,6 +184,6 @@ export class Stage {
     this.scene.resize(innerWidth, innerHeight);
     this.mainRect = rect(this.main);
     for (const id of CAMERA_IDS) this.tiles[id] = rect(byId(`cam-${id}`));
-    for (const v of [this.bigMap, this.miniMap, this.bigEyes, this.miniEyes, this.gps]) v.resize();
+    for (const v of [this.bigMap, this.miniMap, this.bigEyes, this.miniEyes, this.gps, this.netGps]) v.resize();
   }
 }

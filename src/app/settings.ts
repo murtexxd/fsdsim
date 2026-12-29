@@ -7,6 +7,8 @@ import { readStorage, writeStorage } from './storage.ts';
 /** Все настройки приложения в одном месте. Новая настройка: строка здесь, строка в DEFAULTS и элемент в нужном окне из src/ui/panels. */
 export interface Values {
   view: '3d' | 'cab' | '2d' | 'net';
+  /** Что показывает вид «Глазами сети»: что сеть поняла или что она получает на вход. */
+  eyes: 'scene' | 'input';
   timeScale: number;
   entry: Entry;
 
@@ -50,6 +52,7 @@ const kmh = (speed: number) => Math.round((speed * 3.6) / 5) * 5;
 
 export const DEFAULTS: Readonly<Values> = {
   view: '3d',
+  eyes: 'scene',
   timeScale: 1,
   entry: 'tail',
   aggression: CALM.aggression,
@@ -84,6 +87,7 @@ export const DEFAULTS: Readonly<Values> = {
 /** Допустимые значения списков. По ним же проверяется то, что сохранил браузер. */
 export const CHOICES = {
   view: ['3d', 'cab', '2d', 'net'],
+  eyes: ['scene', 'input'],
   timeScale: [1, 2, 4, 16],
   entry: ['tail', 'nose'],
   traffic: ['none', 'normal', 'heavy', 'slalom'],
