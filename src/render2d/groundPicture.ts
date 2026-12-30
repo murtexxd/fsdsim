@@ -74,6 +74,23 @@ export class GroundPicture {
     ctx.globalCompositeOperation = 'source-atop';
     if (scene.soft && this.lines?.trip === scene.trips) this.placeLines(this.lines, scene.pose);
     ctx.globalCompositeOperation = 'source-over';
+    if (this.far) this.softenEdges();
+  }
+
+  /** Края ближней картинки тают, чтобы под ними без шва проступила дальняя. Верхний край тает и так. */
+  private softenEdges(): void {
+    const { ctx } = this;
+    const [w, h] = [WIDTH * FINE, HEIGHT * FINE];
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalCompositeOperation = 'destination-out';
+    for (const [x0, y0, x1, y1] of [[0, h * 0.92, 0, h], [w * 0.06, 0, 0, 0], [w * 0.94, 0, w, 0]]) {
+      const fade = ctx.createLinearGradient(x0, y0, x1, y1);
+      fade.addColorStop(0, 'rgba(0,0,0,0)');
+      fade.addColorStop(1, '#000');
+      ctx.fillStyle = fade;
+      ctx.fillRect(0, 0, w, h);
+    }
+    ctx.globalCompositeOperation = 'source-over';
   }
 
   private place({ canvas, pose }: { canvas: HTMLCanvasElement; pose: Pose }, now: Pose, alpha: number): void {
@@ -121,6 +138,8 @@ function paint({ data, width, height }: ImageData, ground: Float32Array, marks: 
   const { rows, cols } = grid;
   const cells = rows * cols;
   const view = marks && grid === VIEW ? ground : evenRoad(ground, grid);
+  // В метровых клетках линия выходит втрое толще настоящей, поэтому рисуем её бледнее.
+  const bright = grid === VIEW ? 1 : 0.4;
   for (let y = 0, o = 0; y < height; y++) {
     const v = clamp((y + 0.5) / SMOOTH - 0.5, 0, rows - 1.001);
     const r = Math.floor(v);
@@ -136,7 +155,7 @@ function paint({ data, width, height }: ImageData, ground: Float32Array, marks: 
       const road = mix(i);
       const surface = smoothstep(0.34, 0.54, road);
       const edge = surface * (1 - smoothstep(0.6, 0.82, road));
-      const mark = marks ? smoothstep(0.35, 0.68, mix(i + cells)) : 0;
+      const mark = marks ? smoothstep(0.35, 0.68, mix(i + cells)) * bright : 0;
       const light = Math.max(edge * 0.5, mark);
       data[o] = 46 + light * 190;
       data[o + 1] = 53 + light * 184;

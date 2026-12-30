@@ -206,7 +206,7 @@ export class NeuralDriver {
     // Сбоку сзади у камер слепая зона, а соседа сеть иногда теряет, поэтому место должно быть пустым подряд.
     if (wanted === this.row || speed < MIN_CHANGE_SPEED) return;
     // Сразу обратно не возвращаемся: иначе от каждого колебания сети машина металась бы между полосами.
-    const back = way !== this.lastWay ? 2 - 1.2 * aggression : 0;
+    const back = way !== this.lastWay ? 3 - aggression : 0;
     if (now - this.clearSince[+(way > 0)] < CLEAR_SECONDS || now - this.lastChange < 2.5 - 1.3 * aggression + back) return;
     this.row = wanted;
     this.lastWay = way;
