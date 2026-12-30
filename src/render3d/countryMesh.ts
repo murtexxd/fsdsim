@@ -293,7 +293,7 @@ function addFields(put: Put, city: City, country: Country, rng: Rng, stand: Stan
   const { minY, maxX, maxY } = country.bounds;
   const solid = city.obstacles.filter((o) => (o.kind === 'tree' || o.kind === 'building') && o.maxX > city.max);
   const fields: (Spot & { w: number; d: number; color: string })[] = [];
-  for (let i = 0; i < 260 && fields.length < 46; i++) {
+  for (let i = 0; i < 700 && fields.length < 120; i++) {
     const x = rng.range(city.max + 30, maxX - 30);
     const y = rng.range(minY + 30, maxY - 30);
     const w = rng.range(45, 120);

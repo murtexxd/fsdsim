@@ -12,6 +12,8 @@ const GAP = 4;
 const SIDE = 2.4;
 /** Человек ближе этого вбок от нашего пути: ждём, м. */
 const PERSON_SIDE = 2.2;
+/** Машину дальше этого учитываем, только если сеть видит её не первый раз, м. */
+const DISTANT = 50;
 /** Сколько секунд помнить машину, если сеть на миг перестала её видеть. */
 const MEMORY = 0.5;
 
@@ -26,8 +28,8 @@ export class KeepDistance {
     this.lead = null;
   }
 
-  /** Наибольшая безопасная скорость, м/с. now: время в секундах, steer: угол колёс, рад. */
-  limit(cars: readonly Tracked[], speed: number, steer: number, now: number, aggression = 0): number {
+  /** Наибольшая безопасная скорость, м/с. now: время в секундах, steer: угол колёс, рад. path: насколько правее пройдёт наш путь через столько метров. */
+  limit(cars: readonly Tracked[], speed: number, steer: number, now: number, aggression = 0, path?: (forward: number) => number): number {
     let { lead } = this;
     if (lead) {
       const dt = now - lead.at;
@@ -38,16 +40,17 @@ export class KeepDistance {
     const bend = Math.tan(steer) / DEFAULT_VEHICLE.wheelbase / understeer(speed) / 2;
     let next: Tracked | null = null;
     for (const car of cars) {
-      if (car.forward < 1 || Math.abs(car.right - bend * car.forward ** 2) > SIDE) continue;
+      if (car.forward < 1 || Math.abs(car.right - (path?.(car.forward) ?? bend * car.forward ** 2)) > SIDE) continue;
+      if (car.forward > DISTANT && car.speedForward === undefined) continue;
       if (!next || car.forward < next.forward) next = car;
     }
 
     if (next) {
-      const same = lead && Math.abs(next.forward - lead.forward) < 4 && Math.abs(next.right - lead.right) < 2;
+      const same = lead && Math.abs(next.forward - lead.forward) < 4 + next.forward / 25 && Math.abs(next.right - lead.right) < 2;
       if (lead && same) {
         // Место прыгает на клетку, поэтому скорость уточняем понемногу.
         const miss = next.forward - lead.forward;
-        lead = { forward: lerp(lead.forward, next.forward, 0.5), right: next.right, speed: Math.max(lead.speed + miss * 0.8, 0), seen: now, at: now };
+        lead = { forward: lerp(lead.forward, next.forward, 0.5), right: next.right, speed: Math.max(next.forward > DISTANT ? lerp(lead.speed + miss * 0.2, next.speedForward ?? lead.speed, 0.2) : lead.speed + miss * 0.8, 0), seen: now, at: now };
       } else if (lead || speed > MIN_SPEED) {
         // На автобане сближаемся быстро, ждать, пока скорость посчитается по перемещению, некогда.
         lead = { forward: next.forward, right: next.right, speed: Math.max(Math.min(next.speedForward ?? next.firstSpeed ?? Infinity, speed - 5), 0), seen: now, at: now };

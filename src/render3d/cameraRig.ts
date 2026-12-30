@@ -27,15 +27,15 @@ interface SensorFrame extends FrameSpec {
 }
 
 /**
- * Кадры, которые видит нейросеть. Передняя камера важнее, поэтому подробнее.
- * far это не пятая камера, а середина переднего кадра с двойной чёткостью: там дальние машины и люди.
+ * Кадры, которые видит нейросеть. Передняя камера важнее, поэтому подробнее, а задняя должна заметить того, кто догоняет.
+ * far это не пятая камера, а середина переднего кадра с четверной чёткостью: там дальние машины и изгиб дороги.
  */
 export const SENSOR_FRAMES: SensorFrame[] = [
   { name: 'front', camera: 'front', width: 256, height: 112 },
-  { name: 'rear', camera: 'rear', width: 96, height: 48 },
+  { name: 'rear', camera: 'rear', width: 192, height: 96 },
   { name: 'left', camera: 'left', width: 96, height: 48 },
   { name: 'right', camera: 'right', width: 96, height: 48 },
-  { name: 'far', camera: 'front', width: 128, height: 48, crop: { zoom: 2, x: 192, y: 82 } },
+  { name: 'far', camera: 'front', width: 256, height: 96, crop: { zoom: 4, x: 384, y: 164 } },
 ];
 export const SENSOR_BYTES = SENSOR_FRAMES.reduce((n, f) => n + f.width * f.height * 3, 0);
 

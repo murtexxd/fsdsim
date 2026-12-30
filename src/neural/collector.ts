@@ -14,7 +14,7 @@ import { addSample, createWriter } from './sample.ts';
 
 const TRIPS_PER_CITY = 2;
 /** Строк в одном файле: около 165 МБ. */
-const ROWS_PER_FILE = 1000;
+const ROWS_PER_FILE = 600;
 /** На отдельных снимках машин и людей больше обычного: каждый кадр учит зрение сразу на многих. */
 const CROWD = { cars: 1.6, pedestrians: 2 };
 /** Стоя на светофоре, машина видит одно и то же, поэтому такие кадры почти все пропускаем. */

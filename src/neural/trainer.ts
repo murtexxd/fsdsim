@@ -8,8 +8,8 @@ import { collect, exam, type ExamResult, type JobOptions } from './collector.ts'
 import { NeuralDriver } from './neuralDriver.ts';
 import type { Source } from './sample.ts';
 
-/** Одна строка датасета это 0,1 с и примерно 164 КБ. */
-const MEGABYTES_PER_MINUTE = 98;
+/** Одна строка датасета это 0,1 с и примерно 274 КБ. */
+const MEGABYTES_PER_MINUTE = 164;
 const COLLECT_ROWS = 14_000;
 const FIX_ROWS = 14_000;
 /** Отдельных снимков с разных мест вдобавок к поездкам. */

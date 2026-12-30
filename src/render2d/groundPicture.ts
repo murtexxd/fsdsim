@@ -4,7 +4,7 @@ import { PAINT_CELL } from '../neural/paintMap.ts';
 import type { PaintPicture, PaintRequest } from '../neural/paintWorker.ts';
 import type { SteadyScene } from '../neural/steadyScene.ts';
 import { SENSOR_LENSES } from '../render3d/cameraRig.ts';
-import { VIEW } from '../sensors/viewGrid.ts';
+import { FAR, VIEW } from '../sensors/viewGrid.ts';
 
 /** Во сколько раз сетка сети увеличивается перед рисованием. */
 const SMOOTH = 4;
@@ -13,12 +13,16 @@ const WIDTH = VIEW.cols * SMOOTH;
 const HEIGHT = VIEW.rows * SMOOTH;
 /** Во сколько раз общая картинка подробнее: разметка с камер тоньше клеток сети. */
 const FINE = 2;
+type Grid = typeof VIEW | typeof FAR;
 
 /** Дорога и разметка сверху, повёрнутые под то место, где машина сейчас. Одна картинка на все экраны сети. */
 export class GroundPicture {
   /** Строка 0 в VIEW.ahead метрах впереди, ширина от -VIEW.side до VIEW.side. */
   readonly canvas = sheet(WIDTH * FINE, HEIGHT * FINE);
   private readonly ctx = this.canvas.getContext('2d')!;
+  /** То же для дальней сетки, крупнее: лежит под ближней картинкой. null, если модель вдаль не смотрит. */
+  far: HTMLCanvasElement | null = null;
+  private readonly wide = { canvas: sheet(FAR.cols * SMOOTH, FAR.rows * SMOOTH), image: new ImageData(FAR.cols * SMOOTH, FAR.rows * SMOOTH), last: sheet(FAR.cols * SMOOTH, FAR.rows * SMOOTH), pose: {} as Pose };
   private readonly image = new ImageData(WIDTH, HEIGHT);
   private last = { canvas: sheet(), pose: {} as Pose };
   private before = { canvas: sheet(), pose: {} as Pose };
@@ -40,10 +44,22 @@ export class GroundPicture {
     if (scene.answers !== this.painted) {
       this.painted = scene.answers;
       [this.before, this.last] = [this.last, this.before];
-      this.paint(scene.ground, !scene.soft);
+      paint(this.image, scene.ground, !scene.soft, VIEW);
+      if (scene.farGround) {
+        paint(this.wide.image, scene.farGround, true, FAR);
+        this.wide.last.getContext('2d')!.putImageData(this.wide.image, 0, 0);
+        this.wide.pose = { ...scene.groundPose };
+      }
       this.last.canvas.getContext('2d')!.putImageData(this.image, 0, 0);
       this.last.pose = { ...scene.groundPose };
       if (scene.soft) this.findLines(scene);
+    }
+    this.far = scene.farGround ? this.wide.canvas : null;
+    if (this.far) {
+      const under = this.far.getContext('2d')!;
+      under.setTransform(1, 0, 0, 1, 0, 0);
+      under.clearRect(0, 0, this.far.width, this.far.height);
+      place(under, this.wide.last, this.wide.pose, scene.pose, FAR, 1);
     }
     const { ctx } = this;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -60,19 +76,9 @@ export class GroundPicture {
     ctx.globalCompositeOperation = 'source-over';
   }
 
-  /** Кладёт картинку, снятую в одной позе машины, так, как она видна из другой. */
   private place({ canvas, pose }: { canvas: HTMLCanvasElement; pose: Pose }, now: Pose, alpha: number): void {
-    const cos = Math.cos(pose.heading - now.heading);
-    const sin = Math.sin(pose.heading - now.heading);
-    const dx = pose.x - now.x;
-    const dy = pose.y - now.y;
-    const forward = dx * Math.cos(now.heading) + dy * Math.sin(now.heading);
-    const right = dy * Math.cos(now.heading) - dx * Math.sin(now.heading);
-    const k = (SMOOTH / VIEW.cell) * FINE;
-    const { ahead, side } = VIEW;
     this.ctx.globalAlpha = alpha;
-    this.ctx.setTransform(cos * FINE, sin * FINE, -sin * FINE, cos * FINE, k * (right + side + ahead * sin - side * cos), k * (ahead - forward - ahead * cos - side * sin));
-    this.ctx.drawImage(canvas, 0, 0);
+    place(this.ctx, canvas, pose, now, VIEW, FINE);
   }
 
   /** Карта краски стоит в городе, поэтому между ответами сети она просто едет назад и не мигает. */
@@ -95,41 +101,53 @@ export class GroundPicture {
     const { inputs, view, pose } = thought;
     this.finder.postMessage({ lenses: SENSOR_LENSES, inputs, view: view.slice(0, CELLS * 2), pose, things: blockers, trip: trips } satisfies PaintRequest);
   }
+}
 
-  /** Превращает вероятности дороги в гладкую картинку сверху. marks: добавить и разметку, как её отметила сама сеть. */
-  private paint(ground: Float32Array, marks: boolean): void {
-    const view = marks ? ground : evenRoad(ground);
-    const { data } = this.image;
-    for (let y = 0, o = 0; y < HEIGHT; y++) {
-      const v = clamp((y + 0.5) / SMOOTH - 0.5, 0, VIEW.rows - 1.001);
-      const r = Math.floor(v);
-      const fy = v - r;
-      // К дальнему краю картинка растворяется.
-      const fade = clamp(y / (HEIGHT * 0.15), 0, 1);
-      for (let x = 0; x < WIDTH; x++, o += 4) {
-        const u = clamp((x + 0.5) / SMOOTH - 0.5, 0, VIEW.cols - 1.001);
-        const c = Math.floor(u);
-        const fx = u - c;
-        const i = r * VIEW.cols + c;
-        const mix = (k: number) =>
-          (view[k] * (1 - fx) + view[k + 1] * fx) * (1 - fy) + (view[k + VIEW.cols] * (1 - fx) + view[k + VIEW.cols + 1] * fx) * fy;
-        const road = mix(i);
-        const surface = smoothstep(0.34, 0.54, road);
-        const edge = surface * (1 - smoothstep(0.6, 0.82, road));
-        const mark = marks ? smoothstep(0.35, 0.68, mix(i + CELLS)) : 0;
-        const light = Math.max(edge * 0.5, mark);
-        data[o] = 46 + light * 190;
-        data[o + 1] = 53 + light * 184;
-        data[o + 2] = 60 + light * 176;
-        data[o + 3] = 255 * fade * Math.max(surface, mark);
-      }
+/** Кладёт картинку, снятую в одной позе машины, так, как она видна из другой. fine: во сколько раз холст подробнее картинки. */
+function place(ctx: CanvasRenderingContext2D, canvas: HTMLCanvasElement, pose: Pose, now: Pose, { ahead, side, cell }: Grid, fine: number): void {
+  const cos = Math.cos(pose.heading - now.heading);
+  const sin = Math.sin(pose.heading - now.heading);
+  const dx = pose.x - now.x;
+  const dy = pose.y - now.y;
+  const forward = dx * Math.cos(now.heading) + dy * Math.sin(now.heading);
+  const right = dy * Math.cos(now.heading) - dx * Math.sin(now.heading);
+  const k = (SMOOTH / cell) * fine;
+  ctx.setTransform(cos * fine, sin * fine, -sin * fine, cos * fine, k * (right + side + ahead * sin - side * cos), k * (ahead - forward - ahead * cos - side * sin));
+  ctx.drawImage(canvas, 0, 0);
+}
+
+/** Превращает вероятности дороги в гладкую картинку сверху. marks: добавить и разметку, как её отметила сама сеть. */
+function paint({ data, width, height }: ImageData, ground: Float32Array, marks: boolean, grid: Grid): void {
+  const { rows, cols } = grid;
+  const cells = rows * cols;
+  const view = marks && grid === VIEW ? ground : evenRoad(ground, grid);
+  for (let y = 0, o = 0; y < height; y++) {
+    const v = clamp((y + 0.5) / SMOOTH - 0.5, 0, rows - 1.001);
+    const r = Math.floor(v);
+    const fy = v - r;
+    // К дальнему краю картинка растворяется.
+    const fade = clamp(y / (height * 0.15), 0, 1);
+    for (let x = 0; x < width; x++, o += 4) {
+      const u = clamp((x + 0.5) / SMOOTH - 0.5, 0, cols - 1.001);
+      const c = Math.floor(u);
+      const fx = u - c;
+      const i = r * cols + c;
+      const mix = (k: number) => (view[k] * (1 - fx) + view[k + 1] * fx) * (1 - fy) + (view[k + cols] * (1 - fx) + view[k + cols + 1] * fx) * fy;
+      const road = mix(i);
+      const surface = smoothstep(0.34, 0.54, road);
+      const edge = surface * (1 - smoothstep(0.6, 0.82, road));
+      const mark = marks ? smoothstep(0.35, 0.68, mix(i + cells)) : 0;
+      const light = Math.max(edge * 0.5, mark);
+      data[o] = 46 + light * 190;
+      data[o + 1] = 53 + light * 184;
+      data[o + 2] = 60 + light * 176;
+      data[o + 3] = 255 * fade * Math.max(surface, mark);
     }
   }
 }
 
 /** Сглаживает край дороги: сеть отвечает клетками, и без этого он идёт зубцами. */
-function evenRoad(ground: Float32Array): Float32Array {
-  const { rows, cols } = VIEW;
+function evenRoad(ground: Float32Array, { rows, cols }: Grid): Float32Array {
   const out = ground.slice();
   const line = new Float32Array(rows);
   for (let c = 0; c < cols; c++) {

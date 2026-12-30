@@ -17,6 +17,8 @@ export const CARS: Habits = { trust: (d) => ({ along: 0.3 + (d / 35) ** 2, acros
 /** Человека вплотную сеть иногда теряет, поэтому помним его дольше. */
 export const PEOPLE: Habits = { trust: (d) => ({ along: 0.3 + (d / 30) ** 2, across: 0.2 + d / 120, agility: 2 }), speed: 2.5, reach: 2, memory: 1 };
 
+/** Дальше этого место машины сеть называет грубо, м. */
+const DISTANT = 45;
 /** Сколько раз надо увидеть предмет, чтобы верить его скорости и помнить его, когда он пропал. */
 const SURE = 3;
 
@@ -61,7 +63,7 @@ export class Watch {
     const spots = seen.map((b) => ({ b, x: pose.x + b.forward * cos - b.right * sin, y: pose.y + b.forward * sin + b.right * cos }));
     const pairs = this.list.flatMap((w) => spots.map((spot) => ({ w, spot, far: Math.hypot(spot.x - w.motion.x, spot.y - w.motion.y) })));
     const taken = new Set<unknown>();
-    for (const { w, spot } of pairs.filter((p) => p.far < reach).sort((a, b) => a.far - b.far)) {
+    for (const { w, spot } of pairs.filter((p) => p.far < reach + Math.max(Math.hypot(p.spot.b.forward, p.spot.b.right) - DISTANT, 0) / 20).sort((a, b) => a.far - b.far)) {
       if (taken.has(w) || taken.has(spot)) continue;
       taken.add(w).add(spot);
       const { b } = spot;
@@ -71,7 +73,13 @@ export class Watch {
     for (const spot of spots) {
       if (taken.has(spot)) continue;
       const { b, x, y } = spot;
-      this.list.push({ motion: new MotionFilter(x, y, trust(Math.hypot(b.forward, b.right)), speed), last: b, heading: b.angle + pose.heading, hits: 1, seenAt: now });
+      const distance = Math.hypot(b.forward, b.right);
+      const motion = new MotionFilter(x, y, trust(distance), speed);
+      // Вдали место прыгает на метры, и без подсказки сети о скорости машина от ответа к ответу терялась бы.
+      if (distance > DISTANT && b.speedForward !== undefined && b.speedRight !== undefined) {
+        motion.measureSpeed(b.speedForward * cos - b.speedRight * sin, b.speedForward * sin + b.speedRight * cos, 4);
+      }
+      this.list.push({ motion, last: b, heading: b.angle + pose.heading, hits: 1, seenAt: now });
     }
     this.list = this.list.filter((w) => w.seenAt === now || (w.hits >= SURE && now - w.seenAt < memory));
 

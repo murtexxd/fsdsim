@@ -1,6 +1,6 @@
 import { clamp, lerp, wrapAngle } from '../core/math.ts';
 import type { Pose } from '../core/vehicle.ts';
-import { VIEW } from '../sensors/viewGrid.ts';
+import { FAR, VIEW } from '../sensors/viewGrid.ts';
 import { MotionFilter, type Trust } from './motionFilter.ts';
 import type { Thought } from './neuralDriver.ts';
 import type { SeenObject } from './objects.ts';
@@ -9,6 +9,8 @@ import { readScene, type Blob, type SeenLight } from './perception.ts';
 import type { SeenSlot } from './slotFinder.ts';
 
 const CELLS = VIEW.rows * VIEW.cols;
+const FAR_CELLS = FAR.rows * FAR.cols;
+type Grid = typeof VIEW | typeof FAR;
 /** Сколько первых слоёв ответа накапливается: дорога и разметка. */
 const LAYERS = 2;
 /** Доля нового ответа в накопленной дороге. Меньше: спокойнее, но новое появляется позже. */
@@ -17,6 +19,10 @@ const GROUND_GAIN = 0.35;
 const SETTLE = 1;
 /** Линию пути считаем не короче этого: конец обрезается плавно, м. */
 const PATH_REACH = 18;
+/** Докуда экран показывает дорогу, м: не ближе near и не дальше far. Запас нужен, чтобы дальняя машина не липла к краю. */
+const SIGHT = { near: 45, far: FAR.ahead, margin: 12, behind: 7, farBehind: 42 };
+/** За сколько секунд картинка отдаляется и приближается. Приближается медленнее, чтобы не качаться от каждой пропавшей машины. */
+const ZOOM = { out: 0.9, in: 2.6 };
 const LIGHT_COLORS = ['red', 'yellow', 'green'] as const;
 
 export type Kind = 'cars' | 'people' | 'slots' | 'lights';
@@ -91,6 +97,10 @@ export class SteadyScene {
   /** Накопленные дорога и разметка и поза, в которой стояла машина. */
   ground: Float32Array = new Float32Array(CELLS * LAYERS);
   readonly groundPose: Pose = { x: 0, y: 0, heading: 0, steer: 0 };
+  /** То же по дальней сетке, в той же позе; null, если модель её не знает. */
+  farGround: Float32Array | null = null;
+  /** Докуда сеть сейчас видит машины: сколько метров показывать впереди и сзади. Меняется плавно. */
+  readonly sight = { ahead: SIGHT.near, behind: SIGHT.behind };
   /** Растёт с каждым новым ответом. */
   answers = 0;
   /** Насколько новая дорога сменила прежнюю, от 0 до 1. */
@@ -151,6 +161,24 @@ export class SteadyScene {
     for (const kind of Object.keys(RULES) as Kind[]) this.settle(kind, ease);
     this.path.move(ease);
     this.settleReadings(thought, ease);
+    this.settleSight(ease);
+  }
+
+  /** Масштаб экрана идёт за самой дальней машиной, которую сеть видит уверенно. На скорости смотрим дальше и без машин. */
+  private settleSight(dt: number): void {
+    const { sight } = this;
+    let ahead = clamp(this.readings.speed * 1.5, SIGHT.near, 75);
+    let behind = SIGHT.behind;
+    for (const c of this.farGround ? this.things.cars : []) {
+      if (c.missed > 2 || c.hits < 3) continue;
+      ahead = Math.max(ahead, c.forward + SIGHT.margin);
+      // Кого уже не догнать и кто не догоняет, ради того назад не смотрим: важны только те, кто на нашей стороне.
+      if (Math.abs(c.right) < 11) behind = Math.max(behind, 4 - c.forward);
+    }
+    ahead = this.farGround ? Math.min(ahead, SIGHT.far) : SIGHT.near;
+    behind = Math.min(behind, SIGHT.farBehind);
+    sight.ahead += (ahead - sight.ahead) * toward(dt, ahead > sight.ahead ? ZOOM.out : ZOOM.in);
+    sight.behind += (behind - sight.behind) * toward(dt, behind > sight.behind ? ZOOM.out : ZOOM.in);
   }
 
   /** Новый ответ сети. */
@@ -159,18 +187,21 @@ export class SteadyScene {
     this.gap = clamp(this.sinceAnswer, 0.05, 0.25);
     this.sinceAnswer = 0;
     this.answers++;
-    this.ground = this.soft && !first ? accumulate(this.ground, this.groundPose, view, thought.pose) : view.slice(0, CELLS * LAYERS);
+    const blend = this.soft && !first;
+    const { farView } = thought;
+    this.farGround = !farView ? null : blend && this.farGround ? accumulate(this.farGround, this.groundPose, farView, thought.pose, FAR) : farView.slice(0, FAR_CELLS * LAYERS);
+    this.ground = blend ? accumulate(this.ground, this.groundPose, view, thought.pose, VIEW) : view.slice(0, CELLS * LAYERS);
     Object.assign(this.groundPose, thought.pose);
     this.groundBlend = this.soft && !first ? 0 : 1;
 
-    const scene = readScene(view, thought.objects);
+    const scene = readScene(view, thought.objects, thought.farObjects);
     this.blockers = [...scene.cars, ...scene.people];
     for (const kind of Object.keys(RULES) as Kind[]) {
       if (!this.soft) this.things[kind].length = 0;
       this.match(kind, scene[kind], thought);
     }
     const reach = thought.targetSpeed * 2;
-    this.path.aim(reach < 1 ? [] : this.guess.find(view, thought.steer, thought.speed, Math.max(reach, PATH_REACH)), reach < 1 ? 0 : reach + 2.2);
+    this.path.aim(reach < 1 ? [] : this.guess.find(view, thought.steer, thought.speed, Math.max(reach, PATH_REACH), thought.farView), reach < 1 ? 0 : reach + 2.2);
     this.thought = thought;
   }
 
@@ -262,7 +293,8 @@ export class SteadyScene {
       t.angle = t.turn - pose.heading;
       if (kind === 'lights') lampsOf(t.seen).forEach((v, k) => (t.lamps[k] += (v - t.lamps[k]) * quick));
       if (kind === 'slots') t.parallel = (t.seen as SeenSlot).parallel;
-      const inView = t.forward < VIEW.ahead && t.forward > VIEW.ahead - VIEW.rows * VIEW.cell && Math.abs(t.right) < VIEW.side;
+      const { ahead, rows, cell, side } = kind === 'cars' && this.farGround ? FAR : VIEW;
+      const inView = t.forward < ahead && t.forward > ahead - rows * cell && Math.abs(t.right) < side;
       const patience = t.hits < KNOWN ? fresh : known;
       const visible = t.missed < patience && inView ? (t.hits > 1 || !soft ? 1 : first) : 0;
       t.alpha += (visible - t.alpha) * (visible > t.alpha ? quick : slow);
@@ -379,9 +411,10 @@ function toWorld({ forward, right }: Blob, { x, y, heading }: Pose): { x: number
 }
 
 /** Переносит накопленную дорогу в новую позу машины и подмешивает новый ответ. */
-function accumulate(old: Float32Array, from: Pose, view: Float32Array, to: Pose): Float32Array {
-  const out = new Float32Array(CELLS * LAYERS);
-  const { rows, cols, cell, ahead, side } = VIEW;
+function accumulate(old: Float32Array, from: Pose, view: Float32Array, to: Pose, grid: Grid): Float32Array {
+  const { rows, cols, cell, ahead, side } = grid;
+  const cells = rows * cols;
+  const out = new Float32Array(cells * LAYERS);
   const cos = Math.cos(to.heading - from.heading);
   const sin = Math.sin(to.heading - from.heading);
   const dx = to.x - from.x;
@@ -397,15 +430,15 @@ function accumulate(old: Float32Array, from: Pose, view: Float32Array, to: Pose)
       const row = Math.floor(v);
       const col = Math.floor(u);
       if (row < 0 || col < 0 || row >= rows - 1 || col >= cols - 1) {
-        for (let k = 0; k < LAYERS; k++) out[k * CELLS + i] = view[k * CELLS + i];
+        for (let k = 0; k < LAYERS; k++) out[k * cells + i] = view[k * cells + i];
         continue;
       }
       const fv = v - row;
       const fu = u - col;
       for (let k = 0; k < LAYERS; k++) {
-        const o = k * CELLS + row * cols + col;
+        const o = k * cells + row * cols + col;
         const before = lerp(lerp(old[o], old[o + 1], fu), lerp(old[o + cols], old[o + cols + 1], fu), fv);
-        out[k * CELLS + i] = lerp(before, view[k * CELLS + i], GROUND_GAIN);
+        out[k * cells + i] = lerp(before, view[k * cells + i], GROUND_GAIN);
       }
     }
   }

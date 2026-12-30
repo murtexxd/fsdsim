@@ -4,7 +4,7 @@ import { centerDashes, crosswalkStripes, stopLines, type Mark } from '../world/m
 import { DIR_X, DIR_Y } from '../world/roadNetwork.ts';
 import type { City } from '../world/city.ts';
 import { CAR_FIELDS, listObjects, PERSON_FIELDS } from './objects.ts';
-import { LAYER, VIEW } from './viewGrid.ts';
+import { FAR, LAYER, VIEW } from './viewGrid.ts';
 
 const marksByCity = new WeakMap<City, Map<number, Mark[]>>();
 
@@ -32,22 +32,7 @@ export function drawTruth(sim: Simulation, out: Uint8Array, { cars, people } = l
     if (r >= 0 && c >= 0 && r < VIEW.rows && c < VIEW.cols) out[r * VIEW.cols + c] |= layer;
   };
 
-  const turned: Mark[] = [];
-  for (const m of marksNear(city, me)) {
-    if (m.turn !== undefined) {
-      turned.push(m);
-      continue;
-    }
-    for (let x = -m.w / 2 + 0.05; x < m.w / 2; x += 0.25) {
-      for (let y = -m.d / 2 + 0.05; y < m.d / 2; y += 0.25) put(m.x + x, m.y + y, LAYER.marking);
-    }
-  }
-  for (const m of [...turned, ...(city.roads.highway?.marks ?? []), ...(city.roads.country?.marks ?? [])]) {
-    if (Math.abs(m.x - me.x) > VIEW.ahead + 5 || Math.abs(m.y - me.y) > VIEW.ahead + 5) continue;
-    const mc = Math.cos(m.turn ?? 0);
-    const ms = Math.sin(m.turn ?? 0);
-    for (let a = -m.w / 2; a <= m.w / 2; a += 0.25) put(m.x + mc * a, m.y + ms * a, LAYER.marking);
-  }
+  putMarks(city, me, VIEW.ahead + 5, 0.25, put);
   const fill = (x: number, y: number, heading: number, length: number, width: number, layer: number) => {
     const vc = Math.cos(heading);
     const vs = Math.sin(heading);
@@ -85,6 +70,46 @@ export function drawTruth(sim: Simulation, out: Uint8Array, { cars, people } = l
   }
 }
 
+/** То же для дальней сетки, но только дорога и разметка: машины там сеть учит по списку. */
+export function drawFarTruth({ city, vehicle: me }: Simulation, out: Uint8Array): void {
+  const cos = Math.cos(me.heading);
+  const sin = Math.sin(me.heading);
+  for (let r = 0, k = 0; r < FAR.rows; r++) {
+    const f = FAR.ahead - (r + 0.5) * FAR.cell;
+    for (let c = 0; c < FAR.cols; c++, k++) {
+      const s = (c + 0.5) * FAR.cell - FAR.side;
+      out[k] = city.isPaved(me.x + cos * f - sin * s, me.y + sin * f + cos * s) ? LAYER.road : 0;
+    }
+  }
+  putMarks(city, me, FAR.ahead + 5, 0.5, (x, y, layer) => {
+    const dx = x - me.x;
+    const dy = y - me.y;
+    const r = Math.floor((FAR.ahead - (dx * cos + dy * sin)) / FAR.cell);
+    const c = Math.floor((dy * cos - dx * sin + FAR.side) / FAR.cell);
+    if (r >= 0 && c >= 0 && r < FAR.rows && c < FAR.cols) out[r * FAR.cols + c] |= layer;
+  });
+}
+
+/** Обходит всю краску не дальше reach от машины точками через step м. */
+function putMarks(city: City, me: Vehicle, reach: number, step: number, put: (x: number, y: number, layer: number) => void): void {
+  const turned: Mark[] = [];
+  for (const m of marksNear(city, me, reach)) {
+    if (m.turn !== undefined) {
+      turned.push(m);
+      continue;
+    }
+    for (let x = -m.w / 2 + 0.05; x < m.w / 2; x += step) {
+      for (let y = -m.d / 2 + 0.05; y < m.d / 2; y += step) put(m.x + x, m.y + y, LAYER.marking);
+    }
+  }
+  for (const m of [...turned, ...(city.roads.highway?.marks ?? []), ...(city.roads.country?.marks ?? [])]) {
+    if (Math.abs(m.x - me.x) > reach || Math.abs(m.y - me.y) > reach) continue;
+    const mc = Math.cos(m.turn ?? 0);
+    const ms = Math.sin(m.turn ?? 0);
+    for (let a = -m.w / 2; a <= m.w / 2; a += step) put(m.x + mc * a, m.y + ms * a, LAYER.marking);
+  }
+}
+
 /** Сигнал светофора для нашего направления: 0 нет, 1 красный, 2 жёлтый, 3 зелёный. */
 export function lightAhead(sim: Simulation): number {
   const junction = sim.route.nextJunction();
@@ -100,11 +125,10 @@ function visible({ vehicle: me, city }: Simulation, x: number, y: number): boole
   return city.sight.raycast(me.x, me.y, (x - me.x) / dist, (y - me.y) / dist, dist) >= dist - 0.5;
 }
 
-function marksNear(city: City, me: Vehicle): Mark[] {
+function marksNear(city: City, me: Vehicle, reach: number): Mark[] {
   let cache = marksByCity.get(city);
   if (!cache) marksByCity.set(city, (cache = new Map()));
   const { roads, signals } = city;
-  const reach = VIEW.ahead + 5;
   const out: Mark[] = [];
   const c0 = Math.max(Math.floor((me.x - reach) / roads.pitch), 0);
   const r0 = Math.max(Math.floor((me.y - reach) / roads.pitch), 0);

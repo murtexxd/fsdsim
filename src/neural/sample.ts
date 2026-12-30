@@ -4,15 +4,16 @@ import type { Action } from '../core/vehicle.ts';
 import type { Simulation } from '../core/simulation.ts';
 import { DatasetWriter } from '../env/dataset.ts';
 import { SENSOR_BYTES, SENSOR_CAMERAS, SENSOR_FRAMES } from '../render3d/cameraRig.ts';
-import { drawTruth, lightAhead } from '../sensors/birdsEye.ts';
+import { drawFarTruth, drawTruth, lightAhead } from '../sensors/birdsEye.ts';
 import { CAR_FIELDS, CAR_SLOTS, listObjects, PERSON_FIELDS, PERSON_SLOTS } from '../sensors/objects.ts';
-import { LAYER, VIEW } from '../sensors/viewGrid.ts';
+import { FAR, LAYER, VIEW } from '../sensors/viewGrid.ts';
 import { NAV_INPUTS } from '../sensors/navigator.ts';
 
 /** Кто был за рулём во время записи. */
 export type Source = 'human' | 'autopilot' | 'model';
 
 const VIEW_FRAME = { name: 'birds_eye', width: VIEW.cols, height: VIEW.rows, channels: 1 };
+const FAR_FRAME = { name: 'far_eye', width: FAR.cols, height: FAR.rows, channels: 1 };
 
 /**
  * Файл с примерами. Вход сети: только nav и кадры. Остальные столбцы нужны, чтобы
@@ -33,15 +34,15 @@ export function createWriter(source: Source): DatasetWriter {
       { name: 'drives', size: 1 },
       // Стиль езды и полоса шоссе или автобана, по которой сейчас едем: 0 правая, дальше левее. Это вход сети.
       { name: 'style', size: 3 },
-      // Куда перестроился бы учитель: 1 влево, 0 вправо, 0.5 никуда, -1 неизвестно.
-      { name: 'change', size: 1 },
+      // Куда перестроился бы учитель, глядя только на те машины, которые видно сети: 1 влево, 0 вправо, 0.5 никуда, -1 неизвестно.
+      { name: 'shift', size: 1 },
       // Правильный ответ: машины и люди вокруг (src/sensors/objects.ts).
       { name: 'cars', size: CAR_SLOTS * CAR_FIELDS },
       { name: 'people', size: PERSON_SLOTS * PERSON_FIELDS },
     ],
     { source, navNames: NAV_INPUTS, cameras: SENSOR_CAMERAS, layers: Object.keys(LAYER) },
     // Модель «как я» берёт готовое зрение, поэтому в записи человека правильный вид сверху не нужен.
-    source === 'human' ? SENSOR_FRAMES : [...SENSOR_FRAMES, VIEW_FRAME],
+    source === 'human' ? SENSOR_FRAMES : [...SENSOR_FRAMES, VIEW_FRAME, FAR_FRAME],
   );
 }
 
@@ -62,9 +63,11 @@ export function addSample(
   const objects = listObjects(sim);
   let images = frames;
   if (writer.frameSpecs.length > SENSOR_FRAMES.length) {
-    images = new Uint8Array(SENSOR_BYTES + VIEW.rows * VIEW.cols);
+    const near = VIEW.rows * VIEW.cols;
+    images = new Uint8Array(SENSOR_BYTES + near + FAR.rows * FAR.cols);
     images.set(frames);
-    drawTruth(sim, images.subarray(SENSOR_BYTES), objects);
+    drawTruth(sim, images.subarray(SENSOR_BYTES, SENSOR_BYTES + near), objects);
+    drawFarTruth(sim, images.subarray(SENSOR_BYTES + near));
   }
   writer.add(
     [

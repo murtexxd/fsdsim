@@ -23,6 +23,8 @@ const RAMP_HALF = 3;
 const INSET = 13;
 /** От середины автобана до перекрёстков съездов с Landstraße, м. */
 const TERMINAL = 130;
+/** Радиус больших дуг автобана, м. */
+const BEND = 660;
 /** Строк сетки между двумя выездами из города. */
 export const GATE_ROWS = 5;
 
@@ -115,10 +117,16 @@ export class Country {
     const at = (x: number, y: number, r?: number): Waypoint => [edge + x, top + y, r];
     const low = spread + 450;
     const cross = [-250, low];
-    this.bounds = { minX: edge, minY: top - 960, maxX: edge + 1060, maxY: top + low + 710 };
+    // За развязкой прямая, потом затяжная дуга: по ней едут, почти не сбавляя, и видно её издалека.
+    const north = -960 - BEND;
+    const south = low + 720 + BEND;
+    const east = 430 + BEND * 2 + 620;
+    this.bounds = { minX: edge, minY: top + north - 90, maxX: edge + east + 90, maxY: top + south + 90 };
 
-    // Западная сторона идёт на север, поэтому кольцо замыкается по часовой стрелке.
-    this.autobahn = roundedLine([at(430, -870, 240), at(960, -870, 240), at(985, -250, 700), at(885, 300, 700), at(980, 760, 700), at(960, low + 620, 240), at(430, low + 620, 240)], true);
+    // Западная сторона идёт на север, поэтому кольцо замыкается по часовой стрелке. Восточная чуть выгнута, чтобы не была одной прямой.
+    this.autobahn = roundedLine([
+      at(430, north, BEND), at(east, north, BEND), at(east - 60, (north + south) / 2, BEND * 3), at(east, south, BEND), at(430, south, BEND),
+    ], true);
     this.ribbons.push({ kind: 'autobahn', line: this.autobahn, left: AUTOBAHN.edge, right: AUTOBAHN.edge });
 
     const main = roundedLine([

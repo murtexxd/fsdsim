@@ -2,6 +2,8 @@ import { clamp, wrapAngle, type Vec2 } from '../core/math.ts';
 import { toLocal } from '../core/obb.ts';
 import { DECISION_STEPS, DT, type Simulation } from '../core/simulation.ts';
 import { understeer, type Action } from '../core/vehicle.ts';
+import { crosses, sizable } from '../sensors/objects.ts';
+import { FAR } from '../sensors/viewGrid.ts';
 import type { RoadUser, Surroundings } from '../traffic/types.ts';
 import { AUTOBAHN } from '../world/country.ts';
 import { HIGHWAY } from '../world/highway.ts';
@@ -48,6 +50,8 @@ const SIDE_MARGIN = 0.35;
 const STOP_MARGIN = 2.2;
 /** Дальше этого машины на автобане не мешают, м: столько видно и с камеры. */
 const AUTOBAHN_SIGHT = 185;
+/** Глаза передней камеры, м вперёд от центра машины. */
+const EYE = 0.6;
 /** На дугах круче этой, 1/м, автобан уже кончился: это съезд. */
 const RAMP_CURVE = 1 / 200;
 /** На шоссе путь проверяется дальше, для этого точки ставятся реже. */
@@ -98,6 +102,8 @@ export class Autopilot implements Controller {
   private seen = new Set<number | undefined>();
   /** Кривизна дороги рядом. */
   private bend = 0;
+  /** Кого видно с камер нашей машины. По остальным полосу не выбираем: сеть учится у автопилота, а угадать невидимое она не может. */
+  private visible: Set<RoadUser> | null = null;
   private stuckTime = 0;
   private reverseTime = 0;
   private detourTime = 0;
@@ -154,6 +160,7 @@ export class Autopilot implements Controller {
     const { plan } = this;
     const weaving = this.weaving && self.route.onHighway;
     this.manners = weaving ? this.weaveManners : this.ownManners;
+    this.visible = self.id === 0 && (self.route.onHighway || self.route.strand?.kind === 'autobahn') ? seenBy(self, around) : null;
     this.cutIn = this.weaving ? this.watchSides(self, around) : Infinity;
     if (!weaving || !this.weaveThrough(self, around)) {
       this.weave = null;
@@ -253,7 +260,7 @@ export class Autopilot implements Controller {
     const flow = [wanted, wanted];
     const nearest = [Infinity, Infinity];
     for (const other of around.users) {
-      if (other.id === self.id) continue;
+      if (other.id === self.id || (this.visible && !this.visible.has(other))) continue;
       const v = other.vehicle;
       if (Math.abs(v.x - me.x) > 130 || Math.abs(v.y - me.y) > 130) continue;
       const at = highway.locate(v.x, v.y);
@@ -307,7 +314,7 @@ export class Autopilot implements Controller {
     const tempted = [false, false, false];
     const { length } = route.roads.country!.autobahn;
     for (const other of around.users) {
-      if (other.id === self.id) continue;
+      if (other.id === self.id || (this.visible && !this.visible.has(other))) continue;
       const gap = aheadOnAutobahn(self, other, length);
       if (gap === null || Math.abs(gap) > AUTOBAHN_SIGHT) continue;
       const v = other.vehicle;
@@ -683,7 +690,7 @@ export class Autopilot implements Controller {
     const rows = [rowOf(self), this.command ?? this.row];
     let limit = Infinity;
     for (const other of around.users) {
-      if (other.id === self.id) continue;
+      if (other.id === self.id || (this.visible && !this.visible.has(other))) continue;
       const gap = aheadOnAutobahn(self, other, length);
       if (gap === null || gap <= 0 || gap > AUTOBAHN_SIGHT || !rows.some((row) => Math.abs(rowOf(other) - row) < 0.6)) continue;
       // Кто ещё на полосе разгона, нам не мешает.
@@ -725,6 +732,32 @@ export class Autopilot implements Controller {
     }
     return limit;
   }
+}
+
+/** Машины, которые попадают в дальнюю сетку сети, достаточно крупны на кадрах и не закрыты другими. */
+function seenBy({ vehicle: me, id }: RoadUser, { users }: Surroundings): Set<RoadUser> {
+  const cos = Math.cos(me.heading);
+  const sin = Math.sin(me.heading);
+  const eyeX = me.x + cos * EYE;
+  const eyeY = me.y + sin * EYE;
+  const near = users.filter((o) => {
+    if (o.id === id) return false;
+    const dx = o.vehicle.x - me.x;
+    const dy = o.vehicle.y - me.y;
+    const forward = dx * cos + dy * sin;
+    const right = dy * cos - dx * sin;
+    return forward < FAR.ahead && forward > FAR.ahead - FAR.rows * FAR.cell && Math.abs(right) < FAR.side && sizable(forward, right);
+  });
+  const boxes = near.map((user) => {
+    const { x, y, heading, params } = user.vehicle;
+    return { user, x, y, cos: Math.cos(heading), sin: Math.sin(heading), halfLength: params.length / 2, halfWidth: params.width / 2 };
+  });
+  const open = boxes.filter((b) => [-0.9, 0.9].some((s) => [-0.9, 0.9].some((a) => {
+    const x = b.x + b.cos * b.halfLength * a - b.sin * b.halfWidth * s;
+    const y = b.y + b.sin * b.halfLength * a + b.cos * b.halfWidth * s;
+    return !boxes.some((o) => o !== b && crosses(o, eyeX, eyeY, x, y));
+  })));
+  return new Set(open.map((b) => b.user));
 }
 
 /** Полоса автобана, на которой машина сейчас: 0 правая, между полосами дробная. Кто разгоняется на въезде, скоро будет в правой. */

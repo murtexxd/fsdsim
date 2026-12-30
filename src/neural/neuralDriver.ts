@@ -5,6 +5,7 @@ import { DEFAULT_VEHICLE, understeer, type Action, type Pose } from '../core/veh
 import { autobahnPrepare, exitPrepare } from '../control/autopilot.ts';
 import { CALM, type DrivingStyle } from '../control/style.ts';
 import { AUTOBAHN } from '../world/country.ts';
+import { VIEW } from '../sensors/viewGrid.ts';
 import { SENSOR_FRAMES } from '../render3d/cameraRig.ts';
 import type { Profile } from './api.ts';
 import { NAV_INPUTS } from '../sensors/navigator.ts';
@@ -24,6 +25,10 @@ const LANE = 4;
 const MIN_CHANGE_SPEED = 7;
 /** Столько секунд подряд место рядом должно быть пустым. */
 const CLEAR_SECONDS = 0.8;
+/** До стольких метров путь считаем по рулю, дальше по карте навигатора. */
+const BY_WHEEL = 30;
+/** Дальше этого карта для навигатора уже не нужна, м. */
+const FARTHEST = 130;
 const FRONT_BYTES = SENSOR_FRAMES[0].width * SENSOR_FRAMES[0].height * 3;
 
 export interface Thought {
@@ -42,6 +47,9 @@ export interface Thought {
   view: Float32Array | null;
   /** Где центры машин и людей, куда они повёрнуты и едут; читает readObjects. */
   objects: Float32Array | null;
+  /** То же по дальней сетке FAR: дорога с разметкой и машины. null, если модель обучена до её появления. */
+  farView: Float32Array | null;
+  farObjects: Float32Array | null;
   /** Вероятности: нет светофора, красный, жёлтый, зелёный. */
   light: Float32Array | null;
   /** Куда сеть хочет перестроиться: 1 влево, 0 вправо, 0.5 остаться; null, если мы не на шоссе и не на автобане. */
@@ -65,6 +73,8 @@ export class NeuralDriver {
   /** С какого момента пусто справа и слева, с. */
   private clearSince = [-Infinity, -Infinity];
   private lastChange = -Infinity;
+  /** Куда перестраивались в прошлый раз: 1 влево, -1 вправо. */
+  private lastWay = 0;
   private readonly profile: Profile;
   private readonly nav = new Float32Array(NAV_INPUTS.length);
 
@@ -113,6 +123,8 @@ export class NeuralDriver {
     inputs.style.data[2] = this.row;
     const free = rows > 1 && sim.navigator.exitDistance() > (onAutobahn ? autobahnPrepare(this.row) : exitPrepare(aggression)) + 40;
     const actual = sim.vehicle.speed;
+    // На автобане изгиб дороги далеко впереди берём у навигатора: по рулю он вдали ошибается на целую полосу.
+    const map = onAutobahn ? Array.from({ length: FARTHEST / 10 + 1 }, (_, i) => sim.navigator.laneAhead(sim.gps, i * 10)) : null;
     const now = sim.steps * DT;
 
     const frames = await shot;
@@ -125,19 +137,27 @@ export class NeuralDriver {
     }
     const { width, height } = SENSOR_FRAMES[0];
     inputs.front_before = { data: frontBefore, dims: [1, height, width, 3] };
-    return this.run(inputs, bend, speed, pose, actual, now, free, rows, aggression);
+    return this.run(inputs, bend, speed, pose, actual, now, free, rows, aggression, map);
   }
 
-  private async run(inputs: Inputs, bend: number, speed: number, pose: Pose, actual: number, now: number, free: boolean, rows: number, aggression: number): Promise<Action> {
-    const { control, birds_eye: view, light, lane, objects } = await runModel(this.profile, inputs);
+  private async run(inputs: Inputs, bend: number, speed: number, pose: Pose, actual: number, now: number, free: boolean, rows: number, aggression: number, map: number[] | null): Promise<Action> {
+    const { control, birds_eye: view, light, lane, objects, far_view: farView, far_objects: farObjects } = await runModel(this.profile, inputs);
     const [steer, wanted] = control;
     // Сеть «Как я» должна повторять человека вместе с ошибками, поэтому страховка только у сети по правилам.
-    const scene = this.profile === 'rules' && view ? readScene(view, objects) : { cars: [], people: [] };
+    const scene = this.profile === 'rules' && view ? readScene(view, objects, farObjects) : { cars: [], people: [] };
     const cars = this.cars.update(scene.cars, pose, now);
     const people = this.people.update(scene.people, pose, now);
-    const safe = this.profile === 'rules' ? this.distance.limit(cars, speed, pose.steer, now, aggression) : Infinity;
-    this.chooseLane(free ? (lane?.[0] ?? 0.5) : 0, rows, cars, speed, pose.steer, now, aggression);
-    let targetSpeed = Math.min(wanted, this.remembered(Math.min(safe, yieldToPeople(people, speed, pose.steer), yieldToCars(cars, speed, pose.steer)), now), bend);
+    const curve = Math.tan(pose.steer) / DEFAULT_VEHICLE.wheelbase / understeer(speed) / 2;
+    const path = (forward: number) => {
+      if (!map || forward < BY_WHEEL) return curve * forward ** 2;
+      const i = Math.min(forward / 10, map.length - 1.001);
+      return map[Math.floor(i)] + (map[Math.floor(i) + 1] - map[Math.floor(i)]) * (i % 1);
+    };
+    // Наперерез едут только рядом, а вдали направление машины ещё неточное.
+    const close = cars.filter((c) => c.forward < VIEW.ahead);
+    const safe = this.profile === 'rules' ? this.distance.limit(cars, speed, pose.steer, now, aggression, path) : Infinity;
+    this.chooseLane(free ? (lane?.[0] ?? 0.5) : 0, rows, cars, speed, path, now, aggression);
+    let targetSpeed = Math.min(wanted, this.remembered(Math.min(safe, yieldToPeople(people, speed, pose.steer), yieldToCars(close, speed, pose.steer)), now), bend);
     // Стоит и хочет ползти: значит, ждёт. Иначе по чуть-чуть въехала бы в машину впереди или за стоп-линию.
     if (this.profile === 'rules' && speed < 0.6 && targetSpeed < 1.5) targetSpeed = 0;
     this.thought = {
@@ -149,6 +169,8 @@ export class NeuralDriver {
       speed: actual,
       view: view ?? null,
       objects: objects ?? null,
+      farView: farView ?? null,
+      farObjects: farObjects ?? null,
       light: light ?? null,
       lane: free && lane ? lane[0] : null,
       row: this.row,
@@ -163,7 +185,7 @@ export class NeuralDriver {
   }
 
   /** Сеть говорит, куда перестроиться. Перестраиваемся на одну полосу, только если она уверена и сама видит, что там пусто. */
-  private chooseLane(wish: number, rows: number, cars: readonly (Blob & Partial<SeenObject>)[], speed: number, steer: number, now: number, aggression: number): void {
+  private chooseLane(wish: number, rows: number, cars: readonly (Blob & Partial<SeenObject>)[], speed: number, path: (forward: number) => number, now: number, aggression: number): void {
     if (rows === 1) {
       this.wish = 0.5;
       return;
@@ -172,10 +194,9 @@ export class NeuralDriver {
     this.wish += (wish - this.wish) * 0.3;
     const way = this.wish > 0.7 ? 1 : this.wish < 0.3 ? -1 : 0;
     const wanted = clamp(this.row + way, 0, rows - 1);
-    const bend = Math.tan(steer) / DEFAULT_VEHICLE.wheelbase / understeer(speed) / 2;
     const taken = (side: number) =>
       cars.some(({ forward, right, speedForward }) => {
-        if (Math.abs(right - bend * forward ** 2 - side) > 1.9) return false;
+        if (Math.abs(right - path(forward) - side) > 1.9) return false;
         // Чем быстрее сближаемся, тем больше нужно места: впереди тормозить нам, а сзади догоняют нас.
         const closing = speed - (speedForward ?? speed);
         return forward > -10 + Math.min(closing, 0) * 2 && forward < 9 + Math.max(closing, 0) * 1.3;
@@ -184,8 +205,11 @@ export class NeuralDriver {
     if (taken(LANE)) this.clearSince[0] = now;
     // Сбоку сзади у камер слепая зона, а соседа сеть иногда теряет, поэтому место должно быть пустым подряд.
     if (wanted === this.row || speed < MIN_CHANGE_SPEED) return;
-    if (now - this.clearSince[+(way > 0)] < CLEAR_SECONDS || now - this.lastChange < 2.5 - 1.3 * aggression) return;
+    // Сразу обратно не возвращаемся: иначе от каждого колебания сети машина металась бы между полосами.
+    const back = way !== this.lastWay ? 2 - 1.2 * aggression : 0;
+    if (now - this.clearSince[+(way > 0)] < CLEAR_SECONDS || now - this.lastChange < 2.5 - 1.3 * aggression + back) return;
     this.row = wanted;
+    this.lastWay = way;
     this.wish = 0.5;
     this.clearSince = [now, now];
     this.lastChange = now;
@@ -204,6 +228,7 @@ export class NeuralDriver {
       this.wish = 0.5;
       this.clearSince = [-Infinity, -Infinity];
       this.lastChange = -Infinity;
+      this.lastWay = 0;
     }
     this.lastSim = sim;
     this.lastStep = sim.steps;

@@ -7,16 +7,15 @@ import type { Blob } from '../neural/perception.ts';
 import type { SeenSlot } from '../neural/slotFinder.ts';
 import type { Readings, SteadyScene, Track } from '../neural/steadyScene.ts';
 import { COLORS, LIGHTS } from '../render/palette.ts';
-import { VIEW } from '../sensors/viewGrid.ts';
+import { FAR, VIEW } from '../sensors/viewGrid.ts';
 import type { GroundPicture } from './groundPicture.ts';
 
 const SCREEN = { back: '#101316', car: '#a9b4bd', person: '#ffb347', path: '76 154 255', slot: '110 176 255', chosen: '72 214 130', text: '#e9ebec', muted: '#98a0a6' };
-/** Воображаемая камера позади и выше машины: метры и наклон вниз. */
-const EYE = { back: 13, height: 9, pitch: 0.42 };
-/** Дальше позади картинки уже нет, а за камерой перспектива выворачивается, м. */
-const BEHIND = VIEW.ahead - VIEW.rows * VIEW.cell;
-const PITCH_COS = Math.cos(EYE.pitch);
-const PITCH_SIN = Math.sin(EYE.pitch);
+/**
+ * Воображаемая камера позади и выше машины. Чем дальше сеть видит, тем выше она поднимается.
+ * height: высота на метр показанной дороги; top и bottom: на какой доле экрана лежат её дальний и ближний края; axis: где на экране ось взгляда.
+ */
+const EYE = { height: 0.175, top: 0.07, bottom: 0.94, axis: 0.45 };
 const LIGHT_NAMES = ['red', 'yellow', 'green'] as const;
 /** Размер, которым рисуется свободное место, м: сеть закрашивает только его середину. */
 const SLOT_SIZE = { across: [4.8, 2.4], parallel: [5.9, 2.1] } as const;
@@ -73,6 +72,8 @@ export class PerceptionView {
   private width = 0;
   private height = 0;
   private focus = 0;
+  /** Где сейчас камера: метры позади и над машиной, косинус и синус наклона. */
+  private eye = { back: 13, height: 9, cos: 1, sin: 0 };
 
   /** onPick: щелчок по свободному месту, которое нашла сеть. */
   constructor(canvas: HTMLCanvasElement, scene: SteadyScene, ground: GroundPicture, onPick: (slot: SeenSlot, thought: Thought) => void) {
@@ -157,6 +158,7 @@ export class PerceptionView {
     const { cars, people, slots, lights } = scene.things;
     if (this.hover && !slots.includes(this.hover)) this.hover = null;
 
+    this.aim(scene.sight);
     this.clear();
     if (layers.ground) this.drawGround();
     if (layers.slots) for (const s of slots) this.faded(s, () => this.drawSlot(s, s.parallel, s === this.hover ? 'hover' : 'free'));
@@ -176,8 +178,26 @@ export class PerceptionView {
     return true;
   }
 
+  /** Ставит камеру так, чтобы на экран попало ровно столько дороги, сколько просят. */
+  private aim({ ahead, behind }: { ahead: number; behind: number }): void {
+    const up = Math.atan(((EYE.axis - EYE.top) * this.height) / this.focus);
+    const down = Math.atan(((EYE.bottom - EYE.axis) * this.height) / this.focus);
+    const height = EYE.height * (ahead + behind);
+    // Чем дальше камера от машины, тем меньше угол между краями дороги: подбираем место, где он равен углу экрана.
+    let near = behind + 0.1;
+    let far = behind + 400;
+    for (let i = 0; i < 30; i++) {
+      const back = (near + far) / 2;
+      if (Math.atan2(height, back - behind) - Math.atan2(height, back + ahead) > up + down) near = back;
+      else far = back;
+    }
+    const pitch = Math.atan2(height, near + ahead) + up;
+    this.eye = { back: near, height, cos: Math.cos(pitch), sin: Math.sin(pitch) };
+  }
+
   private faded({ alpha, forward }: Track, draw: () => void): void {
-    if (forward < BEHIND) return;
+    // За камерой перспектива выворачивается.
+    if (forward < 3 - this.eye.back) return;
     this.ctx.globalAlpha = alpha;
     draw();
     this.ctx.globalAlpha = 1;
@@ -215,36 +235,44 @@ export class PerceptionView {
 
   /** Точка в метрах относительно машины -> пиксели экрана. */
   private project(forward: number, right: number, up = 0): Point {
-    const f = forward + EYE.back;
-    const h = up - EYE.height;
-    const depth = Math.max(f * PITCH_COS - h * PITCH_SIN, 0.5);
-    const rise = f * PITCH_SIN + h * PITCH_COS;
-    return [this.width / 2 + (right / depth) * this.focus, this.height * 0.45 - (rise / depth) * this.focus];
+    const { back, height, cos, sin } = this.eye;
+    const f = forward + back;
+    const h = up - height;
+    const depth = Math.max(f * cos - h * sin, 0.5);
+    const rise = f * sin + h * cos;
+    return [this.width / 2 + (right / depth) * this.focus, this.height * EYE.axis - (rise / depth) * this.focus];
   }
 
   /** Обратно: пиксель экрана -> точка на земле. */
   private unproject(x: number, y: number): Point {
-    const slope = (this.height * 0.45 - y) / this.focus;
-    const f = (EYE.height * (PITCH_COS + slope * PITCH_SIN)) / Math.max(PITCH_SIN - slope * PITCH_COS, 1e-3);
-    const depth = f * PITCH_COS + EYE.height * PITCH_SIN;
-    return [f - EYE.back, ((x - this.width / 2) / this.focus) * depth];
+    const { back, height, cos, sin } = this.eye;
+    const slope = (this.height * EYE.axis - y) / this.focus;
+    const f = (height * (cos + slope * sin)) / Math.max(sin - slope * cos, 1e-3);
+    const depth = f * cos + height * sin;
+    return [f - back, ((x - this.width / 2) / this.focus) * depth];
   }
 
   /** Кладёт картинку сверху на землю в перспективе, тонкими полосами. Они ложатся точно в пиксели и не перекрываются, иначе края дороги идут зубчиками. */
   private drawGround(): void {
+    const { far } = this.ground;
+    if (far) this.lay(far, FAR);
+    this.lay(this.ground.canvas, VIEW);
+  }
+
+  private lay(ground: HTMLCanvasElement, { rows, cell, ahead, side }: typeof VIEW | typeof FAR): void {
     const { ctx } = this;
-    const ground = this.ground.canvas;
-    const metersToPixels = ground.height / (VIEW.rows * VIEW.cell);
-    const behind = VIEW.rows * VIEW.cell - VIEW.ahead;
-    const top = Math.max(this.project(VIEW.ahead, 0)[1], 0);
+    const metersToPixels = ground.height / (rows * cell);
+    const behind = rows * cell - ahead;
+    const top = Math.max(this.project(ahead, 0)[1], 0);
     const ratio = this.canvas.height / this.height;
     const step = Math.max(Math.round(ratio), 1) / ratio;
     for (let y = Math.floor(top / step) * step; y < this.height; y += step) {
       const [forward] = this.unproject(0, y + step / 2);
-      if (forward > VIEW.ahead || forward < -behind) continue;
-      const row = clamp((VIEW.ahead - forward) * metersToPixels, 0, ground.height - 1);
-      const left = this.project(forward, -VIEW.side)[0];
-      const right = this.project(forward, VIEW.side)[0];
+      if (forward > ahead) continue;
+      if (forward < -behind) break;
+      const row = clamp((ahead - forward) * metersToPixels, 0, ground.height - 1);
+      const left = this.project(forward, -side)[0];
+      const right = this.project(forward, side)[0];
       ctx.drawImage(ground, 0, row, ground.width, 1, left, y, right - left, step);
     }
   }
@@ -318,7 +346,7 @@ export class PerceptionView {
   private drawWeave({ state, path }: WeaveOverlay): void {
     const { color } = WEAVE_LOOK[state];
     const half = DEFAULT_VEHICLE.width / 2;
-    const seen = path.filter((p) => p.forward > 0 && p.forward < VIEW.ahead);
+    const seen = path.filter((p) => p.forward > 0 && p.forward < FAR.ahead);
     if (seen.length < 3) return;
     const left: Point[] = [];
     const right: Point[] = [];

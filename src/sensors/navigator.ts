@@ -216,6 +216,18 @@ export class Navigator {
     return Infinity;
   }
 
+  /** Насколько правее нас пройдёт наша полоса через столько метров, судя по карте и курсу GPS. Вдали машину по рулю к полосе не отнести. */
+  laneAhead(gps: Gps, forward: number): number {
+    if (!this.route) return 0;
+    const { lanes, roads } = this.route;
+    const start = roads.lanePoint(lanes[this.leg], this.along);
+    let { leg } = this;
+    let along = this.along + forward;
+    while (along > roads.laneLength(lanes[leg]) && lanes[leg + 1] !== undefined) along -= roads.laneLength(lanes[leg++]);
+    const p = roads.lanePoint(lanes[leg], Math.max(along, 0));
+    return (p.y - start.y) * Math.cos(gps.course) - (p.x - start.x) * Math.sin(gps.course);
+  }
+
   /** Заполняет входы в порядке NAV_INPUTS. */
   inputs(gps: Gps, out: Float32Array): Float32Array {
     const current = this.heading;

@@ -2,14 +2,14 @@ import type { Simulation } from '../core/simulation.ts';
 import { DEFAULT_VEHICLE } from '../core/vehicle.ts';
 import { PARKED } from '../world/parking.ts';
 import { DIR_X, DIR_Y } from '../world/roadNetwork.ts';
-import { VIEW } from './viewGrid.ts';
+import { FAR, VIEW } from './viewGrid.ts';
 
 /**
  * Правильный список машин и людей вокруг: по нему сеть учится отвечать «где кто стоит и куда едет».
  * Это ответ для обучения. На вход сети и на экран он не попадает. Поля читает training/train.py.
  */
-export const CAR_SLOTS = 48;
-/** Вперёд и вправо от нас, м; направление, рад; скорость по земле вперёд и вправо, м/с; закрыта ли она от нас. */
+export const CAR_SLOTS = 96;
+/** Вперёд и вправо от нас, м; направление, рад; скорость по земле вперёд и вправо, м/с; не видно ли её: закрыта или слишком мала на кадрах. */
 export const CAR_FIELDS = 6;
 export const PERSON_SLOTS = 32;
 /** То же без направления. */
@@ -18,8 +18,30 @@ export const PERSON_FIELDS = 5;
 /** Где стоит передняя камера: из неё проверяем, кто кого закрывает, м вперёд от центра машины. */
 const EYE = 0.6;
 const BACK = VIEW.rows * VIEW.cell - VIEW.ahead;
+const FAR_BACK = FAR.rows * FAR.cell - FAR.ahead;
 /** Дом закрывает предмет, если луч упёрся в стену раньше, чем за столько метров до него. */
 const WALL_GAP = 0.5;
+
+/** Куда смотрят кадры сети: половина обзора, рад, и сколько пикселей занимает метр в метре от камеры. Числа из src/render3d/cameraRig.ts. */
+const LOOKS = [
+  { yaw: 0, half: 0.24, focus: 494 },
+  { yaw: 0, half: 0.78, focus: 124 },
+  { yaw: Math.PI, half: 0.85, focus: 80 },
+  { yaw: Math.PI / 2, half: 0.9, focus: 36 },
+  { yaw: -Math.PI / 2, half: 0.9, focus: 36 },
+];
+/** Машину мельче стольких пикселей сеть различить не может. */
+const TINY = 2.8;
+
+/** Различима ли машина хоть на одном кадре. */
+export function sizable(forward: number, right: number): boolean {
+  const angle = Math.atan2(right, forward);
+  const near = Math.max(Math.hypot(forward, right), 1);
+  return LOOKS.some(({ yaw, half, focus }) => {
+    const off = Math.abs(Math.atan2(Math.sin(angle - yaw), Math.cos(angle - yaw)));
+    return off < half && (focus * DEFAULT_VEHICLE.width) / (near * Math.cos(off)) > TINY;
+  });
+}
 
 interface Box {
   x: number;
@@ -46,6 +68,10 @@ export function listObjects(sim: Simulation): { cars: Float32Array; people: Floa
     const f = forward(x - me.x, y - me.y);
     return f < VIEW.ahead && f > -BACK && Math.abs(right(x - me.x, y - me.y)) < VIEW.side;
   };
+  const around = (x: number, y: number) => {
+    const f = forward(x - me.x, y - me.y);
+    return f < FAR.ahead && f > -FAR_BACK && Math.abs(right(x - me.x, y - me.y)) < FAR.side;
+  };
   const walled = (x: number, y: number) => {
     const dist = Math.hypot(x - eyeX, y - eyeY);
     return dist > 1 && city.sight.raycast(eyeX, eyeY, (x - eyeX) / dist, (y - eyeY) / dist, dist) < dist - WALL_GAP;
@@ -53,7 +79,7 @@ export function listObjects(sim: Simulation): { cars: Float32Array; people: Floa
 
   const boxes: Box[] = [];
   for (const { vehicle: v } of traffic.cars) {
-    if (Math.hypot(v.x - me.x, v.y - me.y) > VIEW.ahead + 20) continue;
+    if (Math.hypot(v.x - me.x, v.y - me.y) > FAR.ahead + 20) continue;
     const c = Math.cos(v.heading);
     const s = Math.sin(v.heading);
     boxes.push({
@@ -61,19 +87,20 @@ export function listObjects(sim: Simulation): { cars: Float32Array; people: Floa
       vx: c * v.speed - s * v.slide, vy: s * v.speed + c * v.slide,
     });
   }
-  for (const bay of city.parking.near(me.x, me.y, VIEW.ahead)) {
+  for (const bay of city.parking.near(me.x, me.y, FAR.ahead)) {
     for (const { car, dir } of bay.slots) {
       if (car) boxes.push({ x: car.x, y: car.y, cos: DIR_X[dir], sin: DIR_Y[dir], heading: (dir * Math.PI) / 2, halfLength: PARKED.length / 2, halfWidth: PARKED.width / 2, vx: 0, vy: 0 });
     }
   }
 
   const cars = new Float32Array(CAR_SLOTS * CAR_FIELDS).fill(NaN);
-  const near = boxes.filter((b) => inside(b.x, b.y)).sort((a, b) => Math.hypot(a.x - me.x, a.y - me.y) - Math.hypot(b.x - me.x, b.y - me.y));
+  const near = boxes.filter((b) => around(b.x, b.y)).sort((a, b) => Math.hypot(a.x - me.x, a.y - me.y) - Math.hypot(b.x - me.x, b.y - me.y));
   near.slice(0, CAR_SLOTS).forEach((b, i) => {
     // Машину видно, если видна хотя бы четверть её точек. Крыши почти на высоте камеры, поэтому сквозь соседей не заглянуть.
     let seen = 0;
     let points = 0;
-    for (const a of [-0.9, 0, 0.9]) {
+    const small = !sizable(forward(b.x - me.x, b.y - me.y), right(b.x - me.x, b.y - me.y));
+    for (const a of small ? [] : [-0.9, 0, 0.9]) {
       for (const s of [-0.9, 0.9]) {
         const x = b.x + b.cos * b.halfLength * a - b.sin * b.halfWidth * s;
         const y = b.y + b.sin * b.halfLength * a + b.cos * b.halfWidth * s;
@@ -81,7 +108,7 @@ export function listObjects(sim: Simulation): { cars: Float32Array; people: Floa
         if (!walled(x, y) && !boxes.some((o) => o !== b && crosses(o, eyeX, eyeY, x, y))) seen++;
       }
     }
-    cars.set([forward(b.x - me.x, b.y - me.y), right(b.x - me.x, b.y - me.y), b.heading - me.heading, forward(b.vx, b.vy), right(b.vx, b.vy), +(seen / points < 0.25)], i * CAR_FIELDS);
+    cars.set([forward(b.x - me.x, b.y - me.y), right(b.x - me.x, b.y - me.y), b.heading - me.heading, forward(b.vx, b.vy), right(b.vx, b.vy), +(small || seen / points < 0.25)], i * CAR_FIELDS);
   });
 
   const people = new Float32Array(PERSON_SLOTS * PERSON_FIELDS).fill(NaN);
@@ -95,7 +122,7 @@ export function listObjects(sim: Simulation): { cars: Float32Array; people: Floa
 }
 
 /** Проходит ли отрезок через машину. */
-function crosses(b: Box, x0: number, y0: number, x1: number, y1: number): boolean {
+export function crosses(b: Pick<Box, 'x' | 'y' | 'cos' | 'sin' | 'halfLength' | 'halfWidth'>, x0: number, y0: number, x1: number, y1: number): boolean {
   const ax = (x0 - b.x) * b.cos + (y0 - b.y) * b.sin;
   const ay = (y0 - b.y) * b.cos - (x0 - b.x) * b.sin;
   const dx = (x1 - x0) * b.cos + (y1 - y0) * b.sin;

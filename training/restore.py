@@ -35,9 +35,11 @@ def load_weights(path, model):
             found[f"{norm}.bias"] = bias
             found[f"{norm}.weight"] = torch.full_like(bias, (1 + modules[norm].eps) ** 0.5)
             found[f"{norm}.running_mean"], found[f"{norm}.running_var"] = torch.zeros_like(bias), torch.ones_like(bias)
+    # Части, добавленные в сеть позже, в файле не найдутся. Но если не нашлось почти ничего, это другая сеть.
     norms = sum(isinstance(m, nn.BatchNorm2d) for m in modules.values())
-    if len(fused) != norms:
+    if len(fused) < norms * 0.5:
         return None
+    model.restored = [modules[f"{n.rsplit('.', 1)[0]}.{int(n.rsplit('.', 1)[1]) + 1}"] for n in fused]
     model.load_state_dict(found, strict=False)
     return sorted(k for k in state if k not in found and not k.endswith(("num_batches_tracked", "grids")))
 
@@ -56,7 +58,7 @@ def _module_path(parts, modules, shape):
 @torch.no_grad()
 def calibrate(model, forward, batches):
     """Измеряет настоящую статистику слоёв нормировки, не меняя ответов сети. forward(batch) прогоняет сеть."""
-    norms = [m for m in model.modules() if isinstance(m, nn.BatchNorm2d)]
+    norms = model.restored
     sums = {m: [0, 0.0, 0.0] for m in norms}
 
     def watch(m, inputs):
