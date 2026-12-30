@@ -31,10 +31,10 @@ export function createWriter(source: Source): DatasetWriter {
       { name: 'episode', size: 1 },
       { name: 'light', size: 1 },
       { name: 'drives', size: 1 },
-      // Стиль езды и полоса шоссе, по которой сейчас едем: 1 левая. Это вход сети.
+      // Стиль езды и полоса шоссе или автобана, по которой сейчас едем: 0 правая, дальше левее. Это вход сети.
       { name: 'style', size: 3 },
-      // Полоса, которую выбрал бы учитель, или -1.
-      { name: 'lane', size: 1 },
+      // Куда перестроился бы учитель: 1 влево, 0 вправо, 0.5 никуда, -1 неизвестно.
+      { name: 'change', size: 1 },
       // Правильный ответ: машины и люди вокруг (src/sensors/objects.ts).
       { name: 'cars', size: CAR_SLOTS * CAR_FIELDS },
       { name: 'people', size: PERSON_SLOTS * PERSON_FIELDS },
@@ -56,7 +56,7 @@ export function addSample(
   episode: number,
   parking = false,
   style: DrivingStyle = CALM,
-  left = false,
+  row = 0,
 ): void {
   const v = sim.vehicle;
   const objects = listObjects(sim);
@@ -79,7 +79,7 @@ export function addSample(
       [parking ? -1 : lightAhead(sim)],
       // 0: манёвр парковки, он учит только зрение.
       [parking ? 0 : 1],
-      [style.aggression, style.violations, +left],
+      [style.aggression, style.violations, row],
       [plan && !parking ? plan.lane : -1],
       objects.cars,
       objects.people,

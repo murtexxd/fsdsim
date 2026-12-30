@@ -18,6 +18,9 @@ export const DECISION_STEPS = 6;
 
 const GPS_STEPS = Math.round(1 / DT / GPS.rate);
 
+/** Где начать: true городское шоссе, false где угодно в городе. */
+export type Place = boolean | 'autobahn' | 'land';
+
 export interface SimulationOptions {
   /** true: маршрут продлевается без конца; false: конечная поездка длиной routeLength. */
   endless: boolean;
@@ -70,7 +73,7 @@ export class Simulation implements RoadUser {
   }
 
   /** Ставит машину на случайную полосу. Одинаковый seed даёт одинаковый старт, маршрут и трафик. */
-  reset(seed: number, place: boolean | 'autobahn' | 'land' = false): void {
+  reset(seed: number, place: Place = false): void {
     const highway = place === true;
     const { roads } = this.city;
     this.destination = null;

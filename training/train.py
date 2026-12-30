@@ -8,9 +8,9 @@ rules продолжает с прошлых весов (--fresh начинае�
 """
 
 import argparse
-import fcntl
 import json
 import os
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -21,6 +21,7 @@ from torch.nn import functional as F
 
 from model import AHEAD, CAR_SPEED, CELL, GRID_COLS, GRID_ROWS, LAYERS, OBJECTS, PERSON_SPEED, SIDE, SPEED_SCALE, Driver
 from nrec import load
+from restore import calibrate, load_weights
 
 ROOT = Path(__file__).resolve().parent.parent
 CHECKPOINTS = ROOT / "training" / "checkpoints"
@@ -29,6 +30,21 @@ STEER_AHEAD = 3  # решений: 0,3 с
 SPEED_AHEAD = 10  # решений: 1 с
 FRAME_GAP = 3  # на сколько решений раньше снят второй кадр; то же число в src/neural/neuralDriver.ts
 BEFORE_MISTAKE = 30  # решений: 3 с
+
+
+def lock_or_exit(file):
+    """Не даёт запустить два обучения сразу. На Windows и на остальных системах файлы запираются по-разному."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise SystemExit("Уже идёт другое обучение, дождись его: вместе они только мешают друг другу") from None
 
 
 def report(message, progress):
@@ -166,7 +182,8 @@ class Data:
             # Записи до появления стилей: спокойная езда. На шоссе машина тогда рулила иначе, и там они учат только зрение.
             styles.append(columns["style"] if "style" in columns else np.zeros((len(frames), 3), np.float32))
             speeds.append(columns["motion"][:, 1])
-            lanes.append(columns["lane"][:, 0] if "lane" in columns else np.full(len(frames), -1))
+            # Раньше столбец назывался lane и значил другое, поэтому старые записи выбору полосы не учат.
+            lanes.append(columns["change"][:, 0] if "change" in columns else np.full(len(frames), -1))
             if "style" not in columns and source != "human":
                 drives[-1][columns["motion"][:, 1] > 11.5] = 0
             if has_view:
@@ -185,7 +202,9 @@ class Data:
             w = 1 + 1.5 * (np.abs(t[:, 0]) > 0.15) + 10 * (np.nan_to_num(r[:, 2]) > 0) + (np.nan_to_num(r[:, 0]) > 0)
             w *= np.where((source == "human") & (t[:, 1] < 0.3) & (columns["motion"][:, 1] < 0.3), 0.2, 1)
             # Моменты, когда полосу пора менять, редки.
-            w = w + 3 * ((lanes[-1] >= 0) & (lanes[-1] != styles[-1][:, 2]))
+            w = w + 3 * ((lanes[-1] >= 0) & (lanes[-1] != 0.5))
+            # На автобане торможение за медленной машиной редкое, а пропустить его нельзя.
+            w = w + 2 * ((speeds[-1] > 28) & (np.nan_to_num(r[:, 1]) > 0))
             w = np.where(drives[-1] > 0, w, 0.6)
             # Отдельные снимки (номер поездки меньше нуля) все разные, поэтому полезнее соседних кадров поездки.
             w = np.where(episode < 0, 3, w)
@@ -265,7 +284,7 @@ def losses(model, views, nav, answers):
     drives = answers["drives"]
     share = drives / drives.sum().clamp(min=1)
     # Одна и та же ошибка руля на скорости уводит вбок гораздо дальше, поэтому и стоит дороже.
-    scale = 1 + (answers["speed"] / 10) ** 2
+    scale = 1 + (answers["speed"] / 10) ** 2 / (1 + answers["speed"] ** 2 / 1560)  # знаменатель это understeer() из vehicle.ts
     steer = (F.smooth_l1_loss(out[:, 0] * scale, y[:, 0] * scale, beta=0.05, reduction="none") * share).sum()
     speed = (F.smooth_l1_loss(out[:, 1], y[:, 1] / SPEED_SCALE, beta=0.1, reduction="none") * share).sum()
     known = ~torch.isnan(answers["reasons"])
@@ -276,7 +295,7 @@ def losses(model, views, nav, answers):
     asked = (answers["lane"] >= 0).float()
     choice = F.binary_cross_entropy_with_logits(lane, answers["lane"].clamp(min=0), reduction="none")
     total = total + 0.3 * (choice * asked).sum() / asked.sum().clamp(min=1)
-    right = torch.stack([(((lane > 0) == (answers["lane"] > 0.5)) * asked).sum(), asked.sum()])
+    right = torch.stack([(((lane.sigmoid() - answers["lane"]).abs() < 0.25) * asked).sum(), asked.sum()])
 
     lit = (answers["light"] >= 0).float()
     signal = F.cross_entropy(light, answers["light"].clamp(min=0), reduction="none")
@@ -347,6 +366,9 @@ def train_mode(model):
 
 
 def main():
+    # Приложение читает вывод как UTF-8, а Windows по умолчанию пишет в своей кодировке.
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser()
     parser.add_argument("--profile", choices=FILES, default="rules")
     parser.add_argument("--data", type=Path, default=ROOT / "data")
@@ -366,10 +388,7 @@ def main():
         raise SystemExit("Нет твоих записей" if mine else "Нет данных автопилота")
     CHECKPOINTS.mkdir(parents=True, exist_ok=True)
     lock = (CHECKPOINTS / ".lock").open("w")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        raise SystemExit("Уже идёт другое обучение, дождись его: вместе они только мешают друг другу") from None
+    lock_or_exit(lock)
     torch.manual_seed(0)
     rng = np.random.default_rng(0)
     device = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"
@@ -406,6 +425,14 @@ def main():
         if len(same) < len(fresh):
             report("Сеть изменилась, продолжаю с подошедших весов", 0)
         model.load_state_dict(same, strict=False)
+    elif not mine and not args.fresh and (args.out / f"{name}.onnx").exists():
+        # Контрольной точки нет, но есть готовая модель: продолжаем с её весов, чтобы не учить всё с нуля.
+        absent = load_weights(args.out / f"{name}.onnx", model)
+        if absent is not None:
+            show = lambda raw: losses(model, *data.batch(raw, device))
+            calibrate(model, show, (data.read(rng.choice(train, args.batch, p=p)) for _ in range(12)))
+            resumed = True
+            report("Продолжаю с весов готовой модели" + (f", с нуля: {', '.join(absent)}" if absent else ""), 0)
     args.epochs = args.epochs or (4 if resumed else 8)
     # Записей человека мало, поэтому проходим по ним больше раз.
     steps = min(max(len(train) // args.batch, 80 if mine else 20), MAX_STEPS)
@@ -423,6 +450,11 @@ def main():
                 yield ready.pop(0).result()
                 ready.append(reader.submit(data.read, rng.choice(train, args.batch, p=p)))
 
+    cuda = device == "cuda"
+    if cuda:
+        # Без подбора алгоритма свёртки на Windows считаются в семь раз медленнее, половинная точность даёт ещё вдвое.
+        torch.backends.cudnn.benchmark = True
+        model.to(memory_format=torch.channels_last)
     source = upcoming()
     # Проверке хватает нескольких тысяч примеров.
     check = rng.permutation(check)[:4000]
@@ -434,7 +466,8 @@ def main():
             # Рулю скорость иногда прячем, а чтобы узнать скорость других машин, она нужна всегда.
             answers["pace"] = nav
             views, nav = augment(views, nav)
-            loss, *_ = losses(model, views, nav, answers)
+            with torch.autocast(device, dtype=torch.bfloat16, enabled=cuda):
+                loss, *_ = losses(model, views, nav, answers)
             optimizer.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 5)

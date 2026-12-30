@@ -70,8 +70,10 @@ export const SENSOR_LENSES = SENSOR_FRAMES.map(({ name, camera, width, height, c
   };
 });
 
-function target(width: number, height: number): THREE.WebGLRenderTarget {
-  const t = new THREE.WebGLRenderTarget(width, height, { samples: 4 });
+const SHEET = { width: Math.max(...SENSOR_FRAMES.map((f) => f.width)), height: SENSOR_FRAMES.reduce((sum, f) => sum + f.height, 0) };
+
+function target(width: number, height: number, samples = 4): THREE.WebGLRenderTarget {
+  const t = new THREE.WebGLRenderTarget(width, height, { samples });
   // Пишем и читаем в sRGB, чтобы байты кадра совпадали с тем, что видно на экране.
   t.texture.colorSpace = THREE.SRGBColorSpace;
   return t;
@@ -91,6 +93,9 @@ export class CameraRig {
     lens: new THREE.PerspectiveCamera(),
   }));
   private next = 0;
+  /** Все кадры друг под другом: одно чтение с видеокарты вместо пяти, каждое из которых её останавливает. */
+  private readonly sheet = target(SHEET.width, SHEET.height, 0);
+  private readonly sheetBytes = new Uint8Array(SHEET.width * SHEET.height * 4);
 
   constructor(car: THREE.Object3D) {
     for (const id of CAMERA_IDS) {
@@ -128,7 +133,17 @@ export class CameraRig {
   /** Снимает все камеры для нейросети: RGB, строки сверху вниз, кадры подряд как в SENSOR_FRAMES. */
   captureSensors(renderer: THREE.WebGLRenderer, scene: THREE.Scene): Uint8Array {
     this.shoot(renderer, scene);
-    for (const { target: t, rgba, width, height } of this.sensors) renderer.readRenderTargetPixels(t, 0, 0, width, height, rgba);
+    renderer.initRenderTarget(this.sheet);
+    const at = new THREE.Vector2();
+    for (const { target: t, height } of this.sensors) {
+      renderer.copyTextureToTexture(t.texture, this.sheet.texture, null, at);
+      at.y += height;
+    }
+    renderer.readRenderTargetPixels(this.sheet, 0, 0, SHEET.width, SHEET.height, this.sheetBytes);
+    let from = 0;
+    for (const { rgba, width, height } of this.sensors) {
+      for (let y = 0; y < height; y++, from += SHEET.width * 4) rgba.set(this.sheetBytes.subarray(from, from + width * 4), y * width * 4);
+    }
     return this.pack();
   }
 

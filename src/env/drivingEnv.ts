@@ -1,9 +1,10 @@
 import { Rng } from '../core/math.ts';
-import { DECISION_STEPS, DT, Simulation } from '../core/simulation.ts';
+import { DECISION_STEPS, DT, Simulation, type Place } from '../core/simulation.ts';
 import type { Action } from '../core/vehicle.ts';
 import { NAV_INPUTS } from '../sensors/navigator.ts';
 import { NO_TRAFFIC, type TrafficOptions } from '../traffic/types.ts';
 import type { City } from '../world/city.ts';
+import { AUTOBAHN } from '../world/country.ts';
 import { computeReward, type Outcome } from './reward.ts';
 
 export interface EnvOptions {
@@ -46,9 +47,9 @@ export class DrivingEnv {
     this.sim = this.sims[0];
   }
 
-  reset(seed: number, highway = false): Float32Array {
+  reset(seed: number, place: Place = false): Float32Array {
     this.sim = this.sims[new Rng(seed).int(this.sims.length)];
-    this.sim.reset(seed, highway);
+    this.sim.reset(seed, place);
     this.decisions = 0;
     this.slowTime = 0;
     this.lastSteer = 0;
@@ -85,7 +86,9 @@ export class DrivingEnv {
     if (pedestriansHit > 0) return 'pedestrian';
     if (collisions > 0) return 'crash';
     if (route.remaining < 3) return 'finish';
-    if (route.distance > OFF_ROUTE) return 'off_route';
+    // На автобане маршрут идёт по правой полосе, а ехать можно по любой.
+    const spare = route.strand?.kind === 'autobahn' && route.lateral < 0 ? (AUTOBAHN.lanes - 1) * AUTOBAHN.laneWidth : 0;
+    if (route.distance > OFF_ROUTE + spare) return 'off_route';
     if (this.slowTime >= STUCK_SECONDS) return 'stuck';
     return this.decisions >= this.options.maxDecisions ? 'timeout' : 'running';
   }

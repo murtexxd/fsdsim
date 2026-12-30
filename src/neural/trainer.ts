@@ -10,8 +10,8 @@ import type { Source } from './sample.ts';
 
 /** Одна строка датасета это 0,1 с и примерно 164 КБ. */
 const MEGABYTES_PER_MINUTE = 98;
-const COLLECT_ROWS = 6_000;
-const FIX_ROWS = 8_000;
+const COLLECT_ROWS = 14_000;
+const FIX_ROWS = 14_000;
 /** Отдельных снимков с разных мест вдобавок к поездкам. */
 const SHOTS = 6_000;
 const EXAM_TRIPS = 20;

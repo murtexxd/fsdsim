@@ -13,8 +13,8 @@ import type { RoadUser, SlalomFlow, Surroundings, TrafficOptions, YieldZone } fr
 const RANGE = 170;
 const DESPAWN = 200;
 /** На автобане всё быстрее, поэтому машины нужны дальше. */
-const FAR_RANGE = 280;
-const FAR_DESPAWN = 330;
+const FAR_RANGE = 340;
+const FAR_DESPAWN = 400;
 const PEDESTRIAN_RADIUS = 0.3;
 /** Застрявшая машина исчезает: сначала те, что далеко, потом любые, с. */
 const STUCK_FAR = 40;
@@ -108,7 +108,7 @@ export class Traffic implements Surroundings {
     this.pedestrians = this.pedestrians.filter((p) => this.distance(p) < DESPAWN);
     this.users = [this.ego, ...this.cars];
     if (this.options.slalom) this.refillRows(this.options.slalom);
-    if (this.cars.length < this.options.cars) this.spawnCar(90);
+    if (this.cars.length < this.options.cars) this.spawnCar(this.ego.route.strand ? Math.max(90, this.ego.vehicle.speed * 4.5) : 90);
     for (let i = this.pedestrians.length; i < this.options.pedestrians; i++) this.spawnPedestrian(60);
   }
 

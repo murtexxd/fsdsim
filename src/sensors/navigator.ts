@@ -1,3 +1,4 @@
+import { manners } from '../control/style.ts';
 import { clamp, wrapAngle } from '../core/math.ts';
 import type { Highway } from '../world/highway.ts';
 import { ROAD } from '../world/roadNetwork.ts';
@@ -150,19 +151,24 @@ export class Navigator {
     return limit;
   }
 
-  /** За городом дороги быстрее, поэтому смотрит дальше. */
+  /** За городом дороги быстрее, поэтому смотрит дальше. Изгибы проходит так же, как автопилот, у которого сеть учится. */
   private farSpeed(aggression: number): number {
     const { lanes, roads } = this.route!;
+    const { autobahnLateral, autobahnBrake, landLateral, lateralAccel, brakeAccel } = manners({ aggression, violations: 0 });
+    const autobahn = this.onAutobahn;
+    const brake = autobahn ? autobahnBrake : brakeAccel + 0.5;
     let limit = Infinity;
     let { leg, along } = this;
-    for (let d = 0; d <= 180; d += 4, along += 4) {
+    for (let d = 0; d <= (autobahn ? 420 : 180); d += 4, along += 4) {
       while (along > roads.laneLength(lanes[leg])) {
         along -= roads.laneLength(lanes[leg]);
         if (lanes[++leg] === undefined) return limit;
       }
       const curvature = roads.curvatureAt(lanes[leg], along);
-      const lateral = roads.strand(lanes[leg])?.kind === 'turn' ? BEND.lateral : ARC.lateral - 0.8;
-      if (curvature > 0.002) limit = Math.min(limit, Math.sqrt((lateral + 1.2 * aggression) / curvature + 2 * BEND.brake * Math.max(d - 6, 0)));
+      if (curvature < 0.002) continue;
+      const kind = roads.strand(lanes[leg])?.kind;
+      const lateral = curvature < 1 / 200 ? autobahnLateral : kind === 'land' ? landLateral : kind === 'ramp' ? lateralAccel + 1 : BEND.lateral + 1.2 * aggression;
+      limit = Math.min(limit, Math.sqrt(lateral / curvature + 2 * brake * Math.max(d - 6, 0)));
     }
     return limit;
   }
@@ -190,10 +196,21 @@ export class Navigator {
     return this.route?.roads.isHighway(this.route.lanes[this.leg]) ?? false;
   }
 
-  /** Метров до съезда с шоссе по маршруту. */
+  /** Едем ли по автобану, судя по маршруту. */
+  get onAutobahn(): boolean {
+    return this.route?.roads.strand(this.route.lanes[this.leg])?.kind === 'autobahn';
+  }
+
+  /** Метров до съезда с шоссе или автобана по маршруту. */
   exitDistance(): number {
-    if (!this.route || !this.onHighway) return Infinity;
+    if (!this.route) return Infinity;
     const { lanes, roads } = this.route;
+    if (this.onAutobahn) {
+      let left = roads.laneLength(lanes[this.leg]) - this.along;
+      for (let i = this.leg + 1; i < lanes.length; left += roads.laneLength(lanes[i++])) if (roads.strand(lanes[i])?.kind !== 'autobahn') return left;
+      return Infinity;
+    }
+    if (!this.onHighway) return Infinity;
     let distance = roads.pitch - this.along;
     for (let i = this.leg + 1; i < lanes.length; i++, distance += roads.pitch) if (!roads.isHighway(lanes[i])) return distance;
     return Infinity;

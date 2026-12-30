@@ -10,6 +10,8 @@ from torch import nn
 from torch.nn import functional as F
 
 SPEED_SCALE = 10.0
+# Быстрее машина не умеет: на пустом автобане сеть просит столько, и это полный газ.
+TOP_SPEED = 62.0
 
 # Вид сверху: те же числа в src/sensors/viewGrid.ts.
 GRID_ROWS, GRID_COLS, CELL = 136, 64, 0.5
@@ -174,11 +176,11 @@ class Driver(nn.Module):
         return (out * nav[:, 1:4].unsqueeze(2)).sum(1), self.reasons(z), self.light(front), self.lane(m)[:, 0]
 
     def forward(self, front, rear, left, right, far, front_before, nav, style):
-        """Руль в [-1, 1] и скорость в м/с; вид сверху, сигнал светофора и желание ехать по левой полосе как вероятности."""
+        """Руль в [-1, 1] и скорость в м/с; вид сверху и сигнал светофора как вероятности; куда перестроиться: 1 влево, 0 вправо, 0.5 никуда."""
         ahead, sides, far, *sharp = self.see(front, rear, left, right, far, front_before)
         seen = self.birds_eye.features(ahead, sides, far, *sharp)
         out, _, light, lane = self.think(ahead, sides, far, nav, seen, style)
-        control = torch.stack([out[:, 0].clamp(-1, 1), (out[:, 1] * SPEED_SCALE).clamp(0, 33)], 1)
+        control = torch.stack([out[:, 0].clamp(-1, 1), (out[:, 1] * SPEED_SCALE).clamp(0, TOP_SPEED)], 1)
         objects = self.birds_eye.things(seen, nav)
         objects = torch.cat([objects[:, :2].sigmoid(), objects[:, 2:]], 1)
         return control, self.birds_eye.fine(seen).sigmoid(), light.softmax(1), lane.sigmoid(), objects

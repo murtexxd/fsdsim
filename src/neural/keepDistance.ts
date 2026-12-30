@@ -2,6 +2,7 @@ import { clamp, lerp } from '../core/math.ts';
 import { DEFAULT_VEHICLE, understeer } from '../core/vehicle.ts';
 import type { SeenObject } from './objects.ts';
 import type { Blob } from './perception.ts';
+import type { Tracked } from './watch.ts';
 
 /** Страховка начинает следить за машиной только быстрее этой скорости, м/с: в городе сеть справляется сама. */
 const MIN_SPEED = 11.5;
@@ -26,7 +27,7 @@ export class KeepDistance {
   }
 
   /** Наибольшая безопасная скорость, м/с. now: время в секундах, steer: угол колёс, рад. */
-  limit(cars: readonly Blob[], speed: number, steer: number, now: number, aggression = 0): number {
+  limit(cars: readonly Tracked[], speed: number, steer: number, now: number, aggression = 0): number {
     let { lead } = this;
     if (lead) {
       const dt = now - lead.at;
@@ -35,7 +36,7 @@ export class KeepDistance {
     }
 
     const bend = Math.tan(steer) / DEFAULT_VEHICLE.wheelbase / understeer(speed) / 2;
-    let next: Blob | null = null;
+    let next: Tracked | null = null;
     for (const car of cars) {
       if (car.forward < 1 || Math.abs(car.right - bend * car.forward ** 2) > SIDE) continue;
       if (!next || car.forward < next.forward) next = car;
@@ -48,7 +49,8 @@ export class KeepDistance {
         const miss = next.forward - lead.forward;
         lead = { forward: lerp(lead.forward, next.forward, 0.5), right: next.right, speed: Math.max(lead.speed + miss * 0.8, 0), seen: now, at: now };
       } else if (lead || speed > MIN_SPEED) {
-        lead = { forward: next.forward, right: next.right, speed: Math.max(speed - 5, 0), seen: now, at: now };
+        // На автобане сближаемся быстро, ждать, пока скорость посчитается по перемещению, некогда.
+        lead = { forward: next.forward, right: next.right, speed: Math.max(Math.min(next.speedForward ?? next.firstSpeed ?? Infinity, speed - 5), 0), seen: now, at: now };
       }
     } else if (lead && (now - lead.seen > MEMORY || Math.abs(lead.right) > SIDE)) {
       lead = null;
@@ -65,7 +67,7 @@ export class KeepDistance {
     }
 
     const room = lead.forward - DEFAULT_VEHICLE.length - GAP + 1.5 * aggression;
-    return Math.max(lead.speed + Math.min(0.7 * room, Math.sqrt(8 * Math.max(room, 0))), 0);
+    return Math.max(lead.speed + Math.min(0.7 * room, Math.sqrt((speed > 28 ? 10 : 8) * Math.max(room, 0))), 0);
   }
 }
 

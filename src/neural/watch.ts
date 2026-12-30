@@ -20,9 +20,12 @@ export const PEOPLE: Habits = { trust: (d) => ({ along: 0.3 + (d / 30) ** 2, acr
 /** Сколько раз надо увидеть предмет, чтобы верить его скорости и помнить его, когда он пропал. */
 const SURE = 3;
 
+/** firstSpeed: скорость вперёд, которую назвала сама сеть. Ей верим, пока по перемещению скорость ещё не посчитать. */
+export type Tracked = Blob & Partial<SeenObject> & { firstSpeed?: number };
+
 interface Watched {
   motion: MotionFilter;
-  last: Blob;
+  last: Blob & Partial<SeenObject>;
   /** Поворот в городе, рад. */
   heading: number;
   hits: number;
@@ -48,7 +51,7 @@ export class Watch {
   }
 
   /** Все, кто сейчас вокруг, вместе с недавно пропавшими. Скорость есть только у тех, за кем следим не первый раз. */
-  update(seen: readonly Blob[], pose: Pose, now: number): (Blob & Partial<SeenObject>)[] {
+  update(seen: readonly (Blob & Partial<SeenObject>)[], pose: Pose, now: number): Tracked[] {
     const { trust, speed, reach, memory } = this.habits;
     const cos = Math.cos(pose.heading);
     const sin = Math.sin(pose.heading);
@@ -81,6 +84,7 @@ export class Watch {
         forward: dx * cos + dy * sin,
         right: dy * cos - dx * sin,
         angle: heading - pose.heading,
+        firstSpeed: last.speedForward,
         speedForward: sure ? vx * cos + vy * sin : undefined,
         speedRight: sure ? vy * cos - vx * sin : undefined,
       };

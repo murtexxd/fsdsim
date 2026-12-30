@@ -1,7 +1,7 @@
 import { Autopilot } from '../control/autopilot.ts';
 import { CALM, STYLES, type DrivingStyle } from '../control/style.ts';
 import { clamp, Rng } from '../core/math.ts';
-import { DECISION_STEPS, Simulation } from '../core/simulation.ts';
+import { DECISION_STEPS, Simulation, type Place } from '../core/simulation.ts';
 import { DrivingEnv } from '../env/drivingEnv.ts';
 import type { Outcome } from '../env/reward.ts';
 import type { SceneView } from '../render3d/sceneView.ts';
@@ -12,7 +12,7 @@ import { ParkingAssist } from '../parking/parkingAssist.ts';
 import { placeAnywhere, sendPeopleOnRoad } from './snapshots.ts';
 import { addSample, createWriter } from './sample.ts';
 
-const TRIPS_PER_CITY = 4;
+const TRIPS_PER_CITY = 2;
 /** Строк в одном файле: около 165 МБ. */
 const ROWS_PER_FILE = 1000;
 /** На отдельных снимках машин и людей больше обычного: каждый кадр учит зрение сразу на многих. */
@@ -28,10 +28,12 @@ const SHOTS_PER_SCENE = 8;
 const COLLECT_CITY = 1000;
 const EXAM_CITY = 900_000;
 
-/** В половине городов для примеров есть шоссе: сеть должна узнавать и его. */
-function withHighway(seed: number): boolean {
-  return seed % 2 === 0;
-}
+/** Где проходит поездка для примеров. За городом всё быстрее, поэтому и поездки там длиннее, м. */
+const TRIP_LENGTH = { city: 500, highway: 1600, autobahn: 3000, land: 1800 } as const;
+export type TripKind = keyof typeof TRIP_LENGTH;
+/** Порядок поездок: каждый вид дороги должен встречаться часто, иначе сеть его забудет. */
+const TRIPS: readonly TripKind[] = ['city', 'autobahn', 'highway', 'land', 'autobahn', 'city', 'land', 'autobahn'];
+const PLACE: Record<TripKind, Place> = { city: false, highway: true, autobahn: 'autobahn', land: 'land' };
 
 export interface Progress {
   done: number;
@@ -59,16 +61,17 @@ export interface ExamResult {
  * так сеть учится исправлять именно свои ошибки.
  */
 export async function collect(
-  options: JobOptions & { rows: number; shots: number; seed: number; model: NeuralDriver | null; highway?: boolean; save: (parts: Uint8Array[], source: string) => Promise<void> },
+  options: JobOptions & { rows: number; shots: number; seed: number; model: NeuralDriver | null; trips?: readonly TripKind[]; save: (parts: Uint8Array[], source: string) => Promise<void> },
 ): Promise<number> {
   const { scene, model, shots, signal } = options;
-  /** Только шоссе: для короткого доучивания. */
-  const onlyHighway = options.highway ?? false;
-  const highwayCity = (seed: number) => onlyHighway || withHighway(seed);
+  /** Можно оставить только нужные дороги: для короткого доучивания. */
+  const trips = options.trips ?? TRIPS;
+  const kindOf = (group: number) => trips[group % trips.length];
   const rows = options.rows + shots;
   const source = model ? 'model' : 'autopilot';
   const pilot = new Autopilot();
-  const curved = (seed: number) => seed % 4 < 2;
+  const build = (seed: number, kind: TripKind) =>
+    generateCity({ seed: COLLECT_CITY + seed, highway: kind !== 'city' || seed % 2 === 0, country: kind === 'autobahn' || kind === 'land', curves: seed % 4 < 2 });
   const assist = new ParkingAssist();
   let writer = createWriter(source);
   let total = 0;
@@ -85,9 +88,10 @@ export async function collect(
   const start = { x: 0, y: 0 };
   for (let i = 0; total < shots && !signal.aborted; i++) {
     const seed = options.seed * 10_007 + i;
-    if (!sim || i % SHOTS_PER_CITY === 0) sim = new Simulation(generateCity({ seed: COLLECT_CITY + seed, highway: highwayCity(seed), curves: curved(seed) }), { traffic: crowd });
+    const kind = kindOf(Math.floor(i / SHOTS_PER_CITY));
+    if (!sim || i % SHOTS_PER_CITY === 0) sim = new Simulation(build(seed, kind), { traffic: crowd });
     if (i % SHOTS_PER_SCENE === 0) {
-      sim.reset(seed, onlyHighway || (i / SHOTS_PER_SCENE) % 3 === 0);
+      sim.reset(seed, PLACE[kind]);
       start.x = sim.vehicle.x;
       start.y = sim.vehicle.y;
     }
@@ -108,21 +112,20 @@ export async function collect(
 
   for (let trip = 0; total < rows && !signal.aborted; trip++) {
     const seed = options.seed * 10_007 + trip;
-    if (!city || trip % TRIPS_PER_CITY === 0) city = generateCity({ seed: COLLECT_CITY + seed, highway: highwayCity(seed), curves: curved(seed) });
+    const kind = kindOf(Math.floor(trip / TRIPS_PER_CITY));
+    if (!city || trip % TRIPS_PER_CITY === 0) city = build(seed, kind);
     const rng = new Rng(seed);
-    // Обгонов за короткую поездку почти не бывает, поэтому по шоссе едем дальше.
-    const env = new DrivingEnv([city], { traffic: options.traffic, routeLength: onlyHighway ? 1600 : 500 });
+    const env = new DrivingEnv([city], { traffic: options.traffic, routeLength: TRIP_LENGTH[kind] });
     const style = randomStyle(rng);
     pilot.setStyle(style);
     if (model) model.style = style;
-    // Только для шоссе две трети поездок начинаются на нём, остальные въезжают из города.
-    env.reset(seed, city.roads.highway !== null && (onlyHighway ? trip % 3 !== 0 : trip % 3 === 0));
+    env.reset(seed, PLACE[kind]);
     pilot.reset();
-    let left = false;
+    let row = 0;
     let patience = 0;
     let disturbance = 0;
     let noisy = true;
-    let wantsToPark = !model && !onlyHighway && trip % PARK_EVERY === 0;
+    let wantsToPark = !model && kind === 'city' && trip % PARK_EVERY === 0;
     for (;;) {
       const { sim } = env;
       const spot = wantsToPark ? freeSpotBeside(sim) : null;
@@ -154,7 +157,7 @@ export async function collect(
         sim.traffic.yieldZone = null;
         pilot.reset();
       }
-      pilot.command = model ? model.onLeft : left;
+      pilot.command = model ? model.lane : row;
       const expert = pilot.act(sim);
       const standing = sim.vehicle.speed < 0.2 && pilot.plan.targetSpeed < 0.5;
       const keep = !standing || rng.chance(KEEP_STANDING);
@@ -165,7 +168,7 @@ export async function collect(
       } else {
         // Помеха включается отрезками: сеть видит и ровную езду, и возврат в полосу.
         if (rng.chance(0.02)) noisy = !noisy;
-        disturbance = disturbance * 0.9 + (noisy ? (rng.range(-1, 1) * 0.14) / (1 + sim.vehicle.speed / 15) : 0);
+        disturbance = disturbance * 0.9 + (noisy ? (rng.range(-1, 1) * 0.14 * Math.min(1000 / sim.vehicle.speed ** 2, 1)) / (1 + sim.vehicle.speed / 15) : 0);
         action = { steer: clamp(expert.steer + disturbance, -1, 1), throttle: expert.throttle };
       }
       if (keep && frames) {
@@ -173,9 +176,9 @@ export async function collect(
         total++;
       }
       // Перестраивается не сразу: так в примерах есть и моменты, когда полосу пора менять. Изредка меняет зря, чтобы учиться возвращаться.
-      const wanted = pilot.plan.lane > 0;
-      if (wanted === left) patience = rng.range(0, 1.2);
-      else if ((patience -= 0.1) <= 0) left = wanted;
+      const wanted = pilot.plan.row;
+      if (wanted === row) patience = rng.range(0, 1.2);
+      else if ((patience -= 0.1) <= 0) row = wanted;
       const result = env.step(action);
       if (total % 20 === 0) {
         options.onProgress({ done: total, total: rows, sim });

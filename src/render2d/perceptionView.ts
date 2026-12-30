@@ -448,7 +448,7 @@ export class PerceptionView {
     ctx.fill();
   }
 
-  private drawStatus({ light, targetSpeed, speed, lane, left }: Readings): void {
+  private drawStatus({ light, targetSpeed, speed, lane, row }: Readings): void {
     const { ctx, width } = this;
     const small = width < 260;
     const x = width - (small ? 22 : 34);
@@ -479,7 +479,7 @@ export class PerceptionView {
     ctx.fillText(this.netDrives ? 'хочет ехать' : `сеть ехала бы ${this.shownWish}`, x + r * 1.6, top + r * 8.2 + (small ? 32 : 52));
     // На маленьком экране эту строку закрыла бы подпись.
     if (lane !== null && !small) {
-      const wish = lane > 0.6 !== left && Math.abs(lane - 0.5) > 0.1 ? (left ? 'хочет вправо' : 'хочет влево') : left ? 'левая полоса' : 'правая полоса';
+      const wish = lane > 0.7 ? 'хочет влево' : lane < 0.3 && row > 0 ? 'хочет вправо' : row > 0 ? `${row + 1}-я полоса справа` : 'правая полоса';
       ctx.fillText(wish, x + r * 1.6, top + r * 8.2 + 72);
     }
     ctx.textAlign = 'left';

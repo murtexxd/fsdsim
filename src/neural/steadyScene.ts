@@ -76,7 +76,7 @@ export interface Readings {
   speed: number;
   light: [number, number, number];
   lane: number | null;
-  left: boolean;
+  row: number;
 }
 
 /**
@@ -102,7 +102,7 @@ export class SteadyScene {
   /** Сколько раз картина начиналась заново. */
   trips = 0;
   readonly path = new SteadyPath();
-  readonly readings: Readings = { targetSpeed: 0, speed: 0, light: [0, 0, 0], lane: null, left: false };
+  readonly readings: Readings = { targetSpeed: 0, speed: 0, light: [0, 0, 0], lane: null, row: 0 };
   thought: Thought | null = null;
   /** Изменилось ли что-то с прошлого кадра. */
   changed = true;
@@ -270,14 +270,14 @@ export class SteadyScene {
     this.things[kind] = list.filter((t) => t.alpha > 0.02 || t.missed < (t.hits < KNOWN ? fresh : known));
   }
 
-  private settleReadings({ targetSpeed, speed, light, lane, left }: Thought, dt: number): void {
+  private settleReadings({ targetSpeed, speed, light, lane, row }: Thought, dt: number): void {
     const { readings: r } = this;
     const k = toward(dt, 0.2);
     r.targetSpeed += (targetSpeed - r.targetSpeed) * k;
     r.speed += (speed - r.speed) * k;
     for (let i = 0; i < 3; i++) r.light[i] += (clamp(light?.[i + 1] ?? 0, 0, 1) - r.light[i]) * k;
     r.lane = lane === null ? null : r.lane === null ? lane : r.lane + (lane - r.lane) * k;
-    r.left = left;
+    r.row = row;
   }
 }
 

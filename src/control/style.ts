@@ -20,9 +20,16 @@ export interface Manners {
   /** м/с */
   cruiseSpeed: number;
   highwaySpeed: number;
+  /** Автобан: быстрее, чем может машина, то есть полный газ везде, где пускают дорога и поток. */
+  autobahnSpeed: number;
+  landSpeed: number;
   /** Боковое ускорение в поворотах и торможение, на которые рассчитываем, м/с². */
   lateralAccel: number;
   brakeAccel: number;
+  /** То же на плавных дугах автобана и на Landstraße: там видно далеко, и дорога это позволяет. */
+  autobahnLateral: number;
+  autobahnBrake: number;
+  landLateral: number;
   /** Просвет до машины впереди в потоке, м. */
   gap: number;
   /** Скорость перестроения вбок, м/с. */
@@ -33,8 +40,13 @@ export function manners({ aggression: a, violations: v }: DrivingStyle): Manners
   return {
     cruiseSpeed: 10 + 3.5 * a + 2.5 * v,
     highwaySpeed: 27 + 2.5 * a + 3.5 * v,
+    autobahnSpeed: 62,
+    landSpeed: 26 + 2 * a + 2 * v,
     lateralAccel: 3 + 1.2 * a,
     brakeAccel: 2.5 + 2 * a,
+    autobahnLateral: 6.3 + 0.9 * a,
+    autobahnBrake: 4 + 1.5 * a,
+    landLateral: 3.8 + 1.2 * a,
     gap: 2.2 - 0.7 * a,
     laneRate: 2 + 1.5 * a,
   };

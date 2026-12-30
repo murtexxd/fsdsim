@@ -48,8 +48,8 @@ export const DEFAULT_VEHICLE: VehicleParams = {
   inertia: 2100,
   frontAxle: 1.22,
   centerHeight: 0.52,
-  gripRoad: 1,
-  gripOffRoad: 0.5,
+  gripRoad: 1.06,
+  gripOffRoad: 0.53,
   stiffnessFront: 10,
   stiffnessRear: 12.5,
   torque: 205,
@@ -74,7 +74,7 @@ export interface Pose {
 
 /** Во сколько раз на этой скорости (м/с) машина поворачивает слабее, чем стоят колёса: шины уводит. */
 export function understeer(speed: number): number {
-  return 1 + (speed * speed) / 1700;
+  return 1 + (speed * speed) / 1560;
 }
 
 const GRAVITY = 9.81;
@@ -86,6 +86,16 @@ const MAX_RPM = 6500;
 const SHIFT_SECONDS = 0.2;
 /** Медленнее первой скорости колёса катятся без скольжения, быстрее второй работают только силы шин, м/с. */
 const ROLLING = { from: 3, to: 6 };
+/** За сколько секунд мотор набирает и сбрасывает тягу, а тормоза давление. */
+const RESPONSE = { engine: 0.13, brakes: 0.07 };
+/** Шина даёт боковую силу не сразу, а прокатившись столько метров. */
+const RELAXATION = 0.35;
+/** Перегруженная шина держит хуже: насколько падает коэффициент трения, когда нагрузка на ось вдвое больше обычной и при боковом ускорении 1 g. */
+const LOAD = { axle: 0.12, side: 0.05 };
+/** Круче дороги не бывает, рад: дальше это уже край насыпи, а не уклон. */
+const MAX_SLOPE = 0.12;
+/** Медленнее этого без педалей машину на уклоне держат тормоза, м/с. */
+const HOLD_SPEED = 0.5;
 /** Кузов на пружинах: крен и клевок на 1 м/с², рад, частота и затухание. */
 const SPRINGS = { roll: 0.0075, pitch: 0.0048, rate: 8.5, damping: 0.45 };
 
@@ -119,6 +129,12 @@ export class Vehicle {
   private pitchRate = 0;
   private shifting = 0;
   accel = 0;
+  /** Газ и тормоз, которые уже дошли до колёс, от 0 до 1. */
+  private gas = 0;
+  private brake = 0;
+  /** Боковые силы осей сейчас, Н. */
+  private sideFront = 0;
+  private sideRear = 0;
   /** Сколько ещё секунд после удара машину может разворачивать и на малой скорости. */
   private loose = 0;
 
@@ -134,6 +150,7 @@ export class Vehicle {
     this.heading = heading;
     this.speed = this.slide = this.yawRate = this.steer = this.accel = this.slip = 0;
     this.roll = this.pitch = this.rollRate = this.pitchRate = this.shifting = this.loose = 0;
+    this.gas = this.brake = this.sideFront = this.sideRear = 0;
     this.gear = 1;
     this.rpm = IDLE_RPM;
   }
@@ -189,20 +206,23 @@ export class Vehicle {
     const rearAxle = p.wheelbase - p.frontAxle;
     // При торможении вес уходит на передние колёса, при разгоне на задние.
     const transfer = (p.mass * this.accel * p.centerHeight) / p.wheelbase;
-    const limitFront = grip * Math.max((weight * rearAxle) / p.wheelbase - transfer, weight * 0.1);
-    const limitRear = grip * Math.max((weight * p.frontAxle) / p.wheelbase + transfer, weight * 0.1);
+    const lean = LOAD.side * Math.min(((v * this.yawRate) / GRAVITY) ** 2, 1);
+    const limitFront = axleGrip(grip, (weight * rearAxle) / p.wheelbase, -transfer, lean);
+    const limitRear = axleGrip(grip, (weight * p.frontAxle) / p.wheelbase, transfer, lean);
 
     // Силы вдоль машины. Антиблокировка и контроль тяги не дают колёсам сорваться.
     const braking = (throttle < 0 && v > 0.1) || (throttle > 0 && v < -0.1);
+    this.gas += ((braking ? 0 : Math.max(throttle, 0)) - this.gas) * Math.min(dt / RESPONSE.engine, 1);
+    this.brake += ((braking ? Math.abs(throttle) : 0) - this.brake) * Math.min(dt / RESPONSE.brakes, 1);
     let front = 0;
     let rear = 0;
     if (braking) {
-      const wanted = Math.abs(throttle) * weight * 0.98;
+      const wanted = this.brake * weight * 0.98;
       const share = limitFront / (limitFront + limitRear);
       front = -Math.sign(v) * Math.min(wanted * share, limitFront * 0.96);
       rear = -Math.sign(v) * Math.min(wanted * (1 - share), limitRear * 0.96);
     } else if (throttle >= 0) {
-      front = clamp(this.engineForce(throttle), -limitFront * 0.75, limitFront * 0.75);
+      front = clamp(this.engineForce(this.gas), -limitFront * 0.75, limitFront * 0.75);
     } else {
       front = throttle * p.mass * p.reverseAccel * (1 - Math.max(-v, 0) / p.maxReverseSpeed);
     }
@@ -215,13 +235,17 @@ export class Vehicle {
     if ((braking || handbrake) && next * v < 0) next = 0;
     // Сопротивление всегда гасит скорость и никогда не меняет её знак.
     next = Math.sign(next) * Math.max(Math.abs(next) - (rolling / p.mass) * dt, 0);
+    // В гору машина теряет скорость, с горы набирает. Почти стоящую без педалей держат тормоза, иначе она скатилась бы с моста.
+    if (throttle !== 0 || Math.abs(v) > HOLD_SPEED) next -= GRAVITY * Math.sin(clamp(this.slope, -MAX_SLOPE, MAX_SLOPE)) * dt;
 
     // Поперёк: угол увода каждой оси даёт силу, но не больше той, что осталась от разгона и торможения.
     const along = Math.max(Math.abs(v), ROLLING.from);
     const alphaFront = this.steer * Math.sign(v || 1) - Math.atan2(this.slide + p.frontAxle * this.yawRate, along);
     const alphaRear = -Math.atan2(this.slide - rearAxle * this.yawRate, along);
-    const sideFront = tire(alphaFront, p.stiffnessFront) * spare(limitFront, front);
-    const sideRear = tire(alphaRear, p.stiffnessRear) * (handbrake ? 0.35 * limitRear : spare(limitRear, rear));
+    const settle = Math.min((along * dt) / RELAXATION, 1);
+    this.sideFront += (tire(alphaFront, p.stiffnessFront) * spare(limitFront, front) - this.sideFront) * settle;
+    this.sideRear += (tire(alphaRear, p.stiffnessRear) * (handbrake ? 0.35 * limitRear : spare(limitRear, rear)) - this.sideRear) * settle;
+    const { sideFront, sideRear } = this;
     this.slip = Math.max(Math.hypot(sideFront, front) / limitFront, Math.hypot(sideRear, rear) / limitRear) * Math.min(Math.abs(v) / ROLLING.to, 1);
     let slide = this.slide + ((sideFront * steering + sideRear) / p.mass - v * this.yawRate) * dt;
     let yaw = this.yawRate + ((p.frontAxle * sideFront * steering - rearAxle * sideRear) / p.inertia) * dt;
@@ -302,6 +326,12 @@ export class Vehicle {
 /** Боковая сила шины в долях предела (формула Пацейки): растёт с углом увода, а после пика немного падает. */
 function tire(alpha: number, stiffness: number): number {
   return Math.sin(1.3 * Math.atan(stiffness * alpha));
+}
+
+/** Сколько всего силы держит ось, Н: растёт с нагрузкой, но медленнее неё. */
+function axleGrip(grip: number, rest: number, transfer: number, lean: number): number {
+  const load = Math.max(rest + transfer, (rest + Math.abs(transfer)) * 0.1);
+  return grip * load * (1 - LOAD.axle * (load / rest - 1) - lean);
 }
 
 /** Сколько сцепления осталось на поворот, если часть занята тягой или торможением. */

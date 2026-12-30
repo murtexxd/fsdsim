@@ -15,10 +15,26 @@ const ON_ROAD = 0.7;
 export function placeAnywhere(sim: Simulation, rng: Rng, centerX: number, centerY: number): boolean {
   const { city, vehicle: v, traffic } = sim;
   const bays = city.parking.near(centerX, centerY, 90);
+  const { country } = city.roads;
+  const outside = sim.route.strand !== null;
   for (let attempt = 0; attempt < 40; attempt++) {
     let x: number;
     let y: number;
     let along: number;
+    const spot = outside ? country!.sample(rng, centerX, centerY, 0, 160) : null;
+    if (spot) {
+      // За городом дороги редки: место берётся на них самих, на любой полосе автобана и на обочине.
+      const p = city.roads.lanePoint(spot.lane, spot.offset);
+      along = city.roads.laneHeading(spot.lane, spot.offset);
+      const side = city.roads.strand(spot.lane)!.kind === 'autobahn' ? rng.range(-9, 4) : rng.range(-4, 1.5);
+      const heading = rng.chance(ANY_ANGLE / 2) ? rng.range(-Math.PI, Math.PI) : along + rng.normal() * 0.12;
+      x = p.x - Math.sin(along) * side;
+      y = p.y + Math.cos(along) * side;
+      if (traffic.cars.some(({ vehicle: c }) => Math.hypot(c.x - x, c.y - y) < 5)) continue;
+      v.place(x, y, heading, p.z);
+      city.roads.settle(v);
+      return true;
+    }
     if (bays.length > 0 && rng.chance(NEAR_PARKING)) {
       const bay = bays[rng.int(bays.length)];
       const slot = bay.slots[rng.int(bay.slots.length)];

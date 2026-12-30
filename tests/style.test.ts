@@ -43,10 +43,10 @@ test('Hurry на шоссе: быстрее спокойного, шашкует
   assert.equal(calm.reds, 0);
 });
 
-test('шашки: перестраивается заметно чаще Hurry и никого не задевает', () => {
-  const hurry = ride('hurry', true);
+test('шашки: спокойный водитель перестраивается намного чаще обычного и никого не задевает', () => {
+  const calm = ride('calm', true);
   const weaving = ride('calm', true, true);
-  assert.ok(weaving.changes > hurry.changes * 1.3, `${weaving.changes} против ${hurry.changes}`);
+  assert.ok(weaving.changes >= 30 && weaving.changes > calm.changes * 1.5, `${weaving.changes} против ${calm.changes}`);
   assert.equal(weaving.crashes + weaving.people + weaving.reds, 0);
 });
 

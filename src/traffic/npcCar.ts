@@ -38,7 +38,8 @@ export class NpcCar implements RoadUser {
     this.tint = rng.next();
     const cruiseSpeed = rng.range(7.5, 11);
     // На шоссе быстрые и медленные машины различаются сильнее, поэтому есть кого обгонять.
-    this.pilot = new Autopilot(CALM, { cruiseSpeed, highwaySpeed: 17 + (cruiseSpeed - 7.5) * 2 });
+    const highwaySpeed = 17 + (cruiseSpeed - 7.5) * 2;
+    this.pilot = new Autopilot(CALM, { cruiseSpeed, highwaySpeed, autobahnSpeed: highwaySpeed * 1.28, landSpeed: highwaySpeed * 0.88 });
     this.route = new Route(roads, lane, offset);
     this.slalom = slalom;
     this.extendRoute();
@@ -52,7 +53,7 @@ export class NpcCar implements RoadUser {
     if (slalom && roads.isHighway(lane)) {
       this.inFlow = true;
       this.pace = rng.range(-1, 1);
-      this.pilot.command = left;
+      this.pilot.command = +left;
     }
     this.prevX = p.x;
     this.prevY = p.y;

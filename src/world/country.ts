@@ -159,8 +159,9 @@ export class Country {
       return [0, 1].map((way) => {
         const p = turned(way);
         const { rightLane: main, sideLane: extra } = AUTOBAHN;
-        const off = roundedLine([p(main, 372), p(main, 368, 60), p(extra, 330, 60), p(extra, 215, 120), p(TERMINAL, 85, 90), p(TERMINAL, INSET)]);
-        const on = roundedLine([p(TERMINAL, -INSET), p(TERMINAL, -85, 90), p(extra, -215, 120), p(extra, -332, 90), p(main, -374, 90), p(main, -384)]);
+        // Полоса уходит вбок плавно, чтобы съезжать и вливаться на скорости потока.
+        const off = roundedLine([p(main, 372), p(main, 352, 340), p(extra, 314, 340), p(extra, 215, 120), p(TERMINAL, 85, 90), p(TERMINAL, INSET)]);
+        const on = roundedLine([p(TERMINAL, -INSET), p(TERMINAL, -85, 90), p(extra, -215, 120), p(extra, -322, 380), p(main, -362, 380), p(main, -384)]);
         const exit = this.add('ramp', off, 1);
         const entry = this.add('ramp', on, 0);
         entry.merge = on.length - 126;
