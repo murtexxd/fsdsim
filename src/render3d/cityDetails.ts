@@ -5,11 +5,12 @@ import { BUILDINGS, CARS, COLORS, pick, TREES } from '../render/palette.ts';
 import type { City, Obstacle } from '../world/city.ts';
 import { HIGHWAY } from '../world/highway.ts';
 import { ROAD } from '../world/roadNetwork.ts';
-import { BODIES, bodyFor, carShape, glassMaterial, paintMaterial, wheelSet } from './carShape.ts';
+import { BODIES, bodyFor, carShape, glassMaterial, paintMaterial, underShade, wheelSet } from './carShape.ts';
 import { instanced } from './cityMesh.ts';
 import { addCountryDetails } from './countryMesh.ts';
 import { Model } from './model.ts';
 import type { Nearby } from './nearby.ts';
+import { addRoadDetails } from './roadDetails.ts';
 import { DETAIL_LAYER } from './surface.ts';
 
 /** Мелочи делятся на куски меньше, чем город: их видно только вблизи. */
@@ -52,6 +53,7 @@ export function addDetails(near: Nearby, city: City): void {
   const stand = (s: Spot, m: THREE.Matrix4) => void m.makeRotationY(-s.heading).setPosition(s.x, 0, s.y);
 
   const buildings = city.obstacles.filter((o) => o.kind === 'building' && o.maxX < city.max);
+  addRoadDetails(raw, city);
   addHouses(put, city, buildings);
 
   const { lamps, benches, bins } = streetSpots(city, rng);
@@ -332,6 +334,7 @@ function addGreenery(put: Put, city: City, rng: Rng): void {
 function addParkedCars(put: Put, city: City): void {
   const cars = city.parking.bays.flatMap((b) => b?.slots ?? []).flatMap((s) => s.car ?? []);
   const wheels = wheelSet();
+  const shade = underShade();
   const place = (car: (typeof cars)[number], m: THREE.Matrix4) => void m.makeRotationY((-car.dir * Math.PI) / 2).setPosition(car.x, 0, car.y);
   BODIES.forEach((kind, k) => {
     const own = cars.filter((car) => bodyFor(car.tint) === k);
@@ -342,6 +345,7 @@ function addParkedCars(put: Put, city: City): void {
     };
     put(260, mergeGeometries([body, roof]), own, painted, paintMaterial(), true);
     put(260, glass, own, place, glassMaterial());
+    put(200, shade.geometry, own, place, shade.material);
     put(200, mergeGeometries([trim, mirrors, wheels]), own, place, undefined, true);
     put(200, brake, own, place, new THREE.MeshLambertMaterial({ color: '#6b1512' }));
   });

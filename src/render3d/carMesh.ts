@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import type { Pose, VehicleParams } from '../core/vehicle.ts';
 import { COLORS } from '../render/palette.ts';
-import { carShape, glassMaterial, paintMaterial, WHEEL, wheelShape } from './carShape.ts';
+import { carShape, glassMaterial, paintMaterial, underShade, WHEEL, wheelShape } from './carShape.ts';
 import { DETAIL_LAYER, SENSOR_LAYER } from './surface.ts';
 
 const WHEEL_RADIUS = WHEEL;
@@ -44,6 +44,11 @@ export class CarMesh {
     this.body.add(this.fine(openTop(shape.body), paint), this.fine(shape.trim, matte), this.fine(shape.brake, new THREE.MeshLambertMaterial({ color: '#a81414' })));
     this.cabin.add(this.fine(shape.roof, paint), this.fine(shape.glass, glassMaterial()), this.fine(shape.mirrors, matte));
 
+    const shade = underShade();
+    const below = this.fine(shade.geometry, shade.material);
+    below.castShadow = false;
+    this.root.add(below);
+
     const tire = new THREE.CylinderGeometry(WHEEL_RADIUS, WHEEL_RADIUS, 0.24, 14).rotateX(Math.PI / 2);
     const rim = new THREE.BoxGeometry(WHEEL_RADIUS * 1.3, 0.1, 0.26);
     const dark = new THREE.MeshLambertMaterial({ color: '#17191b' });
@@ -55,7 +60,7 @@ export class CarMesh {
         const wheel = new THREE.Group();
         const simple = [new THREE.Mesh(tire, dark), new THREE.Mesh(rim, light)];
         for (const mesh of simple) mesh.layers.set(SENSOR_LAYER);
-        wheel.add(...simple, this.fine(wheelShape(side, 24), matte));
+        wheel.add(...simple, this.fine(wheelShape(side, 40), matte));
         pivot.add(wheel);
         this.root.add(pivot);
         this.wheels.push(wheel);

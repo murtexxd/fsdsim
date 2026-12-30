@@ -6,7 +6,7 @@ import { CARS, COLORS, LIGHTS, PEDESTRIANS, pick } from '../render/palette.ts';
 import type { Traffic } from '../traffic/traffic.ts';
 import { DIR_X, DIR_Y } from '../world/roadNetwork.ts';
 import type { Light } from '../world/signals.ts';
-import { BODIES, bodyFor, carShape, glassMaterial, paintMaterial, wheelSet } from './carShape.ts';
+import { BODIES, bodyFor, carShape, glassMaterial, paintMaterial, underShade, wheelSet } from './carShape.ts';
 import { DETAIL_LAYER, SENSOR_LAYER } from './surface.ts';
 
 const MAX_CARS = 80;
@@ -69,12 +69,15 @@ export class TrafficMesh {
     const matte = new THREE.MeshLambertMaterial({ vertexColors: true });
     const paint = paintMaterial();
     const glass = glassMaterial();
+    const shade = underShade();
     this.fineCars = BODIES.map((kind) => {
       const { body, roof, glass: panes, trim, mirrors, brake } = carShape(kind);
+      const below = this.fine(shade.geometry, shade.material, MAX_CARS);
+      below.castShadow = below.receiveShadow = false;
       return {
         paint: this.fine(mergeGeometries([body, roof]), paint, MAX_CARS),
         brake: this.fine(brake, new THREE.MeshLambertMaterial(), MAX_CARS),
-        rest: [this.fine(panes, glass, MAX_CARS), this.fine(mergeGeometries([trim, mirrors, wheels]), matte, MAX_CARS)],
+        rest: [below, this.fine(panes, glass, MAX_CARS), this.fine(mergeGeometries([trim, mirrors, wheels]), matte, MAX_CARS)],
       };
     });
 

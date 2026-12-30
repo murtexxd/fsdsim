@@ -30,7 +30,13 @@ const PAINT: Record<Exclude<Surface, 'facade'>, string> = {
     vec2 p = vSpot.xz;
     float px = max(fwidth(p.x), fwidth(p.y));
     float detail = 1.0 + (noise21(p * 0.22) - 0.5) * 0.16 + (noise21(p * 1.3) - 0.5) * 0.09 * (1.0 - smoothstep(0.2, 0.8, px));
-    detail += (hash21(floor(p * 16.0)) - 0.5) * 0.16 * (1.0 - smoothstep(0.02, 0.07, px));
+    // Камешки в битуме: светлые и тёмные зёрна двух размеров.
+    float grain = noise21(p * 38.0) * 0.6 + noise21(p * 83.0 + 7.0) * 0.4;
+    detail += (smoothstep(0.56, 0.82, grain) * 0.34 - smoothstep(0.44, 0.2, grain) * 0.22) * (1.0 - smoothstep(0.006, 0.03, px));
+    detail += (noise21(p * 11.0) - 0.5) * 0.1 * (1.0 - smoothstep(0.03, 0.12, px));
+    // Под острым углом асфальт светлеет: в нём отражается небо.
+    vec3 toEye = normalize(cameraPosition - vSpot);
+    detail *= 1.0 + 0.38 * pow(1.0 - clamp(toEye.y, 0.0, 1.0), 6.0);
     // Заплатки и трещины.
     vec2 patchCell = floor(p / vec2(7.0, 5.0));
     vec2 inPatch = abs(fract(p / vec2(7.0, 5.0)) - 0.5);
@@ -112,6 +118,49 @@ const WINDOWS = `
       diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.13, 0.19, 0.24), mask * 0.75);
     }
   }`;
+
+/** Накладки на дорогу: колеи со следами шин и гравий на обочине. aBand: метры вбок, метры вдоль и видимость. */
+const BANDS = {
+  track: {
+    color: '#0d0f11',
+    alpha: `
+    float side = abs(vBand.x);
+    float rut = exp(-pow((side - 0.78) / 0.25, 2.0));
+    float oil = exp(-pow(vBand.x / 0.3, 2.0));
+    float rough = 0.55 + 0.6 * noise21(vec2(vBand.y * 0.07, vSpot.x * 0.05)) + 0.35 * (noise21(vec2(vBand.y * 0.9, vBand.x * 7.0)) - 0.5);
+    // Изредка кто-то тормозил до следов: две тонкие тёмные полосы.
+    float where = floor(vBand.y / 34.0) + floor(vSpot.x / 90.0) * 17.0;
+    float inside = fract(vBand.y / 34.0);
+    float skid = step(0.88, hash21(vec2(where, 4.1))) * smoothstep(0.1, 0.3, inside) * (1.0 - smoothstep(0.6, 0.66, inside)) * (1.0 - smoothstep(0.07, 0.12, abs(side - 0.76)));
+    float alpha = (rut * 0.2 + oil * 0.1) * rough * vBand.z + skid * 0.3 * min(vBand.z, 1.0);`,
+  },
+  gravel: {
+    color: '#9b917c',
+    alpha: `
+    float ragged = noise21(vSpot.xz * 1.6) * 0.5 + noise21(vSpot.xz * 6.0) * 0.3;
+    float alpha = smoothstep(-0.25, 0.05, vBand.x - ragged * 0.22) * (1.0 - smoothstep(0.35, 1.0, vBand.x * 0.75 + ragged * 0.55)) * min(vBand.z, 1.0) * 0.92;
+    float px = max(fwidth(vSpot.x), fwidth(vSpot.z));
+    float stones = noise21(vSpot.xz * 24.0) * 0.6 + noise21(vSpot.xz * 55.0) * 0.4;
+    diffuseColor.rgb *= 0.92 + (stones - 0.5) * 0.9 * (1.0 - smoothstep(0.015, 0.06, px)) + (noise21(vSpot.xz * 0.5) - 0.5) * 0.25;`,
+  },
+} as const;
+
+/** Прозрачная накладка на дорогу. Рисуется только для человека. */
+export function band(kind: keyof typeof BANDS): THREE.MeshLambertMaterial {
+  const { color, alpha } = BANDS[kind];
+  const material = new THREE.MeshLambertMaterial({ color, transparent: true, depthWrite: false, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -2 });
+  material.onBeforeCompile = (shader) => {
+    shader.uniforms.uDetail = detail;
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute vec3 aBand;\nvarying vec3 vBand;\nvarying vec3 vSpot;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvBand = aBand;\nvSpot = (modelMatrix * vec4(position, 1.0)).xyz;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>\n${NOISE}\nvarying vec3 vBand;`)
+      .replace('#include <color_fragment>', `#include <color_fragment>\n${alpha}\n  diffuseColor.a *= clamp(alpha, 0.0, 1.0);`);
+  };
+  material.customProgramCacheKey = () => `band-${kind}`;
+  return material;
+}
 
 /** Обычный материал, у которого для человека появляется рисунок. Считает его видеокарта, лишних вызовов отрисовки нет. */
 export function surface(color: string, kind: Surface): THREE.MeshLambertMaterial {
