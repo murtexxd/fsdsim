@@ -12,6 +12,8 @@ export const PAINT_CELL = 0.16;
 /** Карта с запасом вокруг машины, чтобы сдвигать её пореже. */
 const REACH = Math.hypot(VIEW.ahead, VIEW.side) + 10;
 export const PAINT_SIZE = Math.ceil((REACH * 2) / PAINT_CELL);
+/** На сколько метров вокруг машины карта отдаёт линии: и там, где уже проехали. */
+const SHOWN = 57;
 /** Когда машина ушла от середины дальше этого, карта сдвигается, м. */
 const SHIFT = 9;
 /** Всё светлое шире этого не разметка, а тротуар или отбойник, м. */
@@ -127,24 +129,20 @@ export class PaintMap {
   }
 
   /** Линии вокруг машины как картинка: белая краска, прозрачность по уверенности. column и row: её угол в клетках города. */
-  picture({ x, y, heading }: Pose): { pixels: Uint8ClampedArray<ArrayBuffer>; width: number; height: number; column: number; row: number } {
+  picture({ x, y }: Pose): { pixels: Uint8ClampedArray<ArrayBuffer>; width: number; height: number; column: number; row: number } {
     const { paint } = this;
     const n = PAINT_SIZE;
-    const middle = (VIEW.ahead - BEHIND) / 2;
-    const half = (VIEW.ahead + BEHIND) / 2;
-    const cos = Math.cos(heading);
-    const sin = Math.sin(heading);
-    const reachX = Math.abs(cos) * half + Math.abs(sin) * VIEW.side + 1;
-    const reachY = Math.abs(sin) * half + Math.abs(cos) * VIEW.side + 1;
-    const left = Math.max(Math.floor((x + cos * middle - reachX) / PAINT_CELL) - this.column, 1);
-    const top = Math.max(Math.floor((y + sin * middle - reachY) / PAINT_CELL) - this.row, 1);
-    const width = Math.min(Math.ceil((reachX * 2) / PAINT_CELL), n - 1 - left);
-    const height = Math.min(Math.ceil((reachY * 2) / PAINT_CELL), n - 1 - top);
+    const left = Math.max(Math.floor((x - SHOWN) / PAINT_CELL) - this.column, 1);
+    const top = Math.max(Math.floor((y - SHOWN) / PAINT_CELL) - this.row, 1);
+    const width = Math.min(Math.ceil((SHOWN * 2) / PAINT_CELL), n - 1 - left);
+    const height = Math.min(Math.ceil((SHOWN * 2) / PAINT_CELL), n - 1 - top);
     const pixels = new Uint8ClampedArray(width * height * 4);
     for (let r = 0, o = 0; r < height; r++) {
       for (let c = 0, i = (top + r) * n + left; c < width; c++, i++, o += 4) {
         // Среднее с соседями: иначе косая линия тоньше клетки идёт лесенкой.
         const near = paint[i - 1] + paint[i + 1] + paint[i - n] + paint[i + n];
+        // Пустых клеток большинство.
+        if (near === 0 && paint[i] === 0) continue;
         const far = paint[i - n - 1] + paint[i - n + 1] + paint[i + n - 1] + paint[i + n + 1];
         const t = clamp((paint[i] * 0.25 + near * 0.125 + far * 0.0625 - 0.14) / 0.24, 0, 1);
         pixels[o] = pixels[o + 1] = pixels[o + 2] = 236;

@@ -1,6 +1,7 @@
 import { clamp, lerp, wrapAngle } from '../core/math.ts';
 import type { Pose } from '../core/vehicle.ts';
 import { FAR, VIEW } from '../sensors/viewGrid.ts';
+import { EyeCamera } from './eyeCamera.ts';
 import { MotionFilter, type Trust } from './motionFilter.ts';
 import type { Thought } from './neuralDriver.ts';
 import type { SeenObject } from './objects.ts';
@@ -19,10 +20,8 @@ const GROUND_GAIN = 0.35;
 const SETTLE = 1;
 /** Линию пути считаем не короче этого: конец обрезается плавно, м. */
 const PATH_REACH = 18;
-/** Докуда экран показывает дорогу, м: не ближе near и не дальше far. Запас нужен, чтобы дальняя машина не липла к краю. */
-const SIGHT = { near: 45, far: FAR.ahead, margin: 12, behind: 7, farBehind: 42 };
-/** За сколько секунд картинка отдаляется и приближается. Приближается медленнее, чтобы не качаться от каждой пропавшей машины. */
-const ZOOM = { out: 0.9, in: 2.6 };
+/** Позади смотрим только за теми, кто на нашей стороне дороги, м. */
+const OUR_SIDE = 11;
 const LIGHT_COLORS = ['red', 'yellow', 'green'] as const;
 
 export type Kind = 'cars' | 'people' | 'slots' | 'lights';
@@ -99,8 +98,8 @@ export class SteadyScene {
   readonly groundPose: Pose = { x: 0, y: 0, heading: 0, steer: 0 };
   /** То же по дальней сетке, в той же позе; null, если модель её не знает. */
   farGround: Float32Array | null = null;
-  /** Докуда сеть сейчас видит машины: сколько метров показывать впереди и сзади. Меняется плавно. */
-  readonly sight = { ahead: SIGHT.near, behind: SIGHT.behind };
+  /** Откуда экран смотрит на дорогу. Идёт за дорогой, поворотами и тем, как далеко сеть видит машины. */
+  readonly camera = new EyeCamera();
   /** Растёт с каждым новым ответом. */
   answers = 0;
   /** Насколько новая дорога сменила прежнюю, от 0 до 1. */
@@ -121,6 +120,7 @@ export class SteadyScene {
   private sinceChange = 0;
   private sinceAnswer = 0;
   private gap = 0.1;
+  private steer = 0;
 
   reset(): void {
     this.thought = null;
@@ -128,6 +128,7 @@ export class SteadyScene {
     this.path.clear();
     this.trips++;
     this.guess.reset();
+    this.camera.reset();
     this.groundBlend = 1;
     this.changed = true;
     this.sinceChange = 0;
@@ -149,7 +150,7 @@ export class SteadyScene {
     this.sinceChange += dt;
     if (fresh || Math.hypot(at.x - this.pose.x, at.y - this.pose.y) > 1e-4 || Math.abs(at.heading - this.pose.heading) > 1e-5) this.sinceChange = 0;
     Object.assign(this.pose, at);
-    this.changed = this.sinceChange < SETTLE;
+    this.changed = this.sinceChange < SETTLE || this.camera.moving;
     if (!this.changed) return;
 
     // На ускоренном времени всё должно успевать за машиной.
@@ -161,24 +162,21 @@ export class SteadyScene {
     for (const kind of Object.keys(RULES) as Kind[]) this.settle(kind, ease);
     this.path.move(ease);
     this.settleReadings(thought, ease);
-    this.settleSight(ease);
+    this.moveCamera(thought, ease);
   }
 
-  /** Масштаб экрана идёт за самой дальней машиной, которую сеть видит уверенно. На скорости смотрим дальше и без машин. */
-  private settleSight(dt: number): void {
-    const { sight } = this;
-    let ahead = clamp(this.readings.speed * 1.5, SIGHT.near, 75);
-    let behind = SIGHT.behind;
+  private moveCamera({ guide, steer }: Thought, dt: number): void {
+    let farthest = 0;
+    let rear = 0;
     for (const c of this.farGround ? this.things.cars : []) {
       if (c.missed > 2 || c.hits < 3) continue;
-      ahead = Math.max(ahead, c.forward + SIGHT.margin);
-      // Кого уже не догнать и кто не догоняет, ради того назад не смотрим: важны только те, кто на нашей стороне.
-      if (Math.abs(c.right) < 11) behind = Math.max(behind, 4 - c.forward);
+      farthest = Math.max(farthest, c.forward);
+      if (Math.abs(c.right) < OUR_SIDE) rear = Math.max(rear, -c.forward);
     }
-    ahead = this.farGround ? Math.min(ahead, SIGHT.far) : SIGHT.near;
-    behind = Math.min(behind, SIGHT.farBehind);
-    sight.ahead += (ahead - sight.ahead) * toward(dt, ahead > sight.ahead ? ZOOM.out : ZOOM.in);
-    sight.behind += (behind - sight.behind) * toward(dt, behind > sight.behind ? ZOOM.out : ZOOM.in);
+    const { points } = this.path;
+    const drift = (points.find((p) => p.forward > 30) ?? points.at(-1))?.right ?? 0;
+    this.steer += (steer - this.steer) * toward(dt, 0.25);
+    this.camera.move({ ...guide, speed: this.readings.speed, steer: this.steer, farthest, rear, drift, limit: this.farGround ? FAR.ahead : VIEW.ahead - 6 }, dt);
   }
 
   /** Новый ответ сети. */

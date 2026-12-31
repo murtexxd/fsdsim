@@ -5,7 +5,9 @@ import { DEFAULT_VEHICLE, understeer, type Action, type Pose } from '../core/veh
 import { autobahnPrepare, exitPrepare } from '../control/autopilot.ts';
 import { CALM, type DrivingStyle } from '../control/style.ts';
 import { AUTOBAHN } from '../world/country.ts';
+import type { RoadKind } from '../sensors/navigator.ts';
 import { VIEW } from '../sensors/viewGrid.ts';
+import { TURN } from '../world/route.ts';
 import { SENSOR_FRAMES } from '../render3d/cameraRig.ts';
 import type { Profile } from './api.ts';
 import { NAV_INPUTS } from '../sensors/navigator.ts';
@@ -50,6 +52,8 @@ export interface Thought {
   /** То же по дальней сетке FAR: дорога с разметкой и машины. null, если модель обучена до её появления. */
   farView: Float32Array | null;
   farObjects: Float32Array | null;
+  /** Что в этот миг говорил навигатор: дорога, поворот и метры до середины перекрёстка. Нужно только экрану. */
+  guide: { road: RoadKind; turn: number; distance: number };
   /** Вероятности: нет светофора, красный, жёлтый, зелёный. */
   light: Float32Array | null;
   /** Куда сеть хочет перестроиться: 1 влево, 0 вправо, 0.5 остаться; null, если мы не на шоссе и не на автобане. */
@@ -126,6 +130,8 @@ export class NeuralDriver {
     // На автобане изгиб дороги далеко впереди берём у навигатора: по рулю он вдали ошибается на целую полосу.
     const map = onAutobahn ? Array.from({ length: FARTHEST / 10 + 1 }, (_, i) => sim.navigator.laneAhead(sim.gps, i * 10)) : null;
     const now = sim.steps * DT;
+    const { road, turn, distance } = sim.navigator;
+    const guide = { road, turn: turn === TURN.right ? 1 : turn === TURN.left ? -1 : 0, distance };
 
     const frames = await shot;
     const frontBefore = this.remember(frames, fresh);
@@ -137,10 +143,10 @@ export class NeuralDriver {
     }
     const { width, height } = SENSOR_FRAMES[0];
     inputs.front_before = { data: frontBefore, dims: [1, height, width, 3] };
-    return this.run(inputs, bend, speed, pose, actual, now, free, rows, aggression, map);
+    return this.run(inputs, bend, speed, pose, actual, now, free, rows, aggression, map, guide);
   }
 
-  private async run(inputs: Inputs, bend: number, speed: number, pose: Pose, actual: number, now: number, free: boolean, rows: number, aggression: number, map: number[] | null): Promise<Action> {
+  private async run(inputs: Inputs, bend: number, speed: number, pose: Pose, actual: number, now: number, free: boolean, rows: number, aggression: number, map: number[] | null, guide: Thought['guide']): Promise<Action> {
     const { control, birds_eye: view, light, lane, objects, far_view: farView, far_objects: farObjects } = await runModel(this.profile, inputs);
     const [steer, wanted] = control;
     // Сеть «Как я» должна повторять человека вместе с ошибками, поэтому страховка только у сети по правилам.
@@ -171,6 +177,7 @@ export class NeuralDriver {
       objects: objects ?? null,
       farView: farView ?? null,
       farObjects: farObjects ?? null,
+      guide,
       light: light ?? null,
       lane: free && lane ? lane[0] : null,
       row: this.row,

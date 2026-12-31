@@ -25,6 +25,9 @@ const BEND = { look: 26, lateral: 2.4, brake: 2 };
 /** То же для дуг шоссе: столько закладывает и автопилот. */
 const ARC = { lateral: 4, brake: 2.5 };
 
+/** Какая дорога под нами, судя по GPS и маршруту. */
+export type RoadKind = 'city' | 'land' | 'highway' | 'autobahn';
+
 const OFF_ROUTE = 15;
 /** На дугах шоссе путь далеко отходит от линий сетки. */
 const OFF_HIGHWAY = 30;
@@ -199,6 +202,13 @@ export class Navigator {
   /** Едем ли по автобану, судя по маршруту. */
   get onAutobahn(): boolean {
     return this.route?.roads.strand(this.route.lanes[this.leg])?.kind === 'autobahn';
+  }
+
+  /** Какая дорога под нами, судя по маршруту. Съезды с автобана считаются Landstraße. */
+  get road(): RoadKind {
+    if (this.onHighway) return 'highway';
+    const strand = this.route?.roads.strand(this.route.lanes[this.leg]);
+    return !strand ? 'city' : strand.kind === 'autobahn' ? 'autobahn' : 'land';
   }
 
   /** Метров до съезда с шоссе или автобана по маршруту. */

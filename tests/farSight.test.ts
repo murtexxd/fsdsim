@@ -110,25 +110,31 @@ test('страховка: медленную машину в дуге далек
 test('экран: масштаб плавно идёт за самой дальней машиной и так же плавно возвращается', () => {
   const scene = new SteadyScene();
   const pose = { x: 0, y: 0, heading: 0, steer: 0 };
+  let road = 'land';
   const answer = (cars: readonly [number, number][], at: number) =>
-    ({ inputs: {}, pose: { ...pose }, at, steer: 0, targetSpeed: 10, speed: 10, view: new Float32Array(VIEW.rows * VIEW.cols * 8), objects: new Float32Array((12 * VIEW.rows * VIEW.cols) / 4), farView: new Float32Array(FAR.rows * FAR.cols * 2), farObjects: farAnswer(cars), light: null, lane: null, row: 0 }) as never;
-  let last = scene.sight.ahead;
+    ({ inputs: {}, pose: { ...pose }, at, steer: 0, targetSpeed: 10, speed: 10, view: new Float32Array(VIEW.rows * VIEW.cols * 8), objects: new Float32Array((12 * VIEW.rows * VIEW.cols) / 4), farView: new Float32Array(FAR.rows * FAR.cols * 2), farObjects: farAnswer(cars), guide: { road, turn: 0, distance: 900 }, light: null, lane: null, row: 0 }) as never;
+  let last = scene.camera.ahead.value;
   let jump = 0;
-  const run = (cars: readonly [number, number][], from: number, seconds: number) => {
-    for (let t = from; t < from + seconds; t += 0.1) {
+  let time = 0;
+  const run = (cars: readonly [number, number][], seconds: number) => {
+    for (let i = 0; i < seconds * 10; i++, time += 0.1) {
+      const t = time;
       const thought = answer(cars, t);
       for (let k = 0; k < 6; k++) {
         scene.update(thought, pose, t + k / 60, 1 / 60);
-        jump = Math.max(jump, Math.abs(scene.sight.ahead - last));
-        last = scene.sight.ahead;
+        jump = Math.max(jump, Math.abs(scene.camera.ahead.value - last));
+        last = scene.camera.ahead.value;
       }
     }
   };
-  run([], 0, 1);
-  assert.ok(scene.sight.ahead < 50);
-  run([[100, 0], [-30, 4]], 1, 8);
-  assert.ok(scene.sight.ahead > 105 && scene.sight.behind > 28, `${scene.sight.ahead} ${scene.sight.behind}`);
-  run([], 9, 14);
-  assert.ok(scene.sight.ahead < 50);
+  run([], 1);
+  jump = 0;
+  assert.ok(scene.camera.ahead.value < 55);
+  road = 'autobahn';
+  run([[100, 0], [-30, 4]], 8);
+  assert.ok(scene.camera.ahead.value > 105 && scene.camera.behind.value > 20, `${scene.camera.ahead.value} ${scene.camera.behind.value}`);
+  road = 'land';
+  run([], 14);
+  assert.ok(scene.camera.ahead.value < 55 && scene.camera.behind.value < 8);
   assert.ok(jump < 2, `рывок ${jump.toFixed(1)} м`);
 });
