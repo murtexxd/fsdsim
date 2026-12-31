@@ -89,6 +89,10 @@ export class Stage {
       this.steady.soft = settings.get('smoothEyes');
       this.steady.reset();
     });
+    settings.bind(['assistants'], () => {
+      this.steady.assistants.on = settings.get('assistants');
+      for (const v of this.eyes) v.refresh();
+    });
     settings.bind(['showMap', 'showEyes', 'showGps', 'showCameras'], () => {
       const show = { 'tile-map': settings.get('showMap'), 'tile-eyes': settings.get('showEyes'), 'tile-gps': settings.get('showGps'), cameras: settings.get('showCameras') };
       for (const [id, visible] of Object.entries(show)) byId(id).hidden = !visible;
@@ -135,6 +139,7 @@ export class Stage {
     const missing = !eyes ? 'Нейросеть сейчас не смотрит' : thought ? 'Модель обучена без зрения.\nОбучи её ещё раз' : '';
     if (!this.showsEyes) return;
     this.steady.manoeuvre = { parking: watch.active, spot: (mine && session.parkingOverlay(pose)?.target) || null, farewell: watch.farewell?.angle ?? null };
+    this.steady.assistants.helm = session.helm;
     this.steady.update(thought, pose, sim.steps * DT - (1 - alpha) * DT, dt);
     this.ground.update(this.steady);
     const own = mine && thought;

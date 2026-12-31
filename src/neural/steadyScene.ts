@@ -1,6 +1,7 @@
 import { clamp, lerp, wrapAngle } from '../core/math.ts';
 import type { Pose } from '../core/vehicle.ts';
 import { FAR, VIEW } from '../sensors/viewGrid.ts';
+import { Assistants } from './assistants.ts';
 import { EyeCamera, NO_MANOEUVRE, type Manoeuvre } from './eyeCamera.ts';
 import { MotionFilter, type Trust } from './motionFilter.ts';
 import type { Thought } from './neuralDriver.ts';
@@ -100,6 +101,8 @@ export class SteadyScene {
   farGround: Float32Array | null = null;
   /** Откуда экран смотрит на дорогу. Идёт за дорогой, поворотами и тем, как далеко сеть видит машины. */
   readonly camera = new EyeCamera();
+  /** Предупреждения об опасностях. */
+  readonly assistants = new Assistants();
   /** Паркуемся ли мы: по этому камера опускается ближе. */
   manoeuvre: Manoeuvre = NO_MANOEUVRE;
   /** Растёт с каждым новым ответом. */
@@ -132,6 +135,7 @@ export class SteadyScene {
     this.trips++;
     this.guess.reset();
     this.camera.reset();
+    this.assistants.reset();
     this.groundBlend = 1;
     this.changed = true;
     this.sinceChange = 0;
@@ -153,7 +157,7 @@ export class SteadyScene {
     this.sinceChange += dt;
     if (fresh || Math.hypot(at.x - this.pose.x, at.y - this.pose.y) > 1e-4 || Math.abs(at.heading - this.pose.heading) > 1e-5) this.sinceChange = 0;
     Object.assign(this.pose, at);
-    this.changed = this.sinceChange < SETTLE || this.camera.moving;
+    this.changed = this.sinceChange < SETTLE || this.camera.moving || this.assistants.busy;
     // На ускоренном времени всё должно успевать за машиной.
     const ease = soft ? Math.max(dt, passed) : Infinity;
     if (!this.changed) {
@@ -167,6 +171,7 @@ export class SteadyScene {
     for (const kind of Object.keys(RULES) as Kind[]) this.settle(kind, ease);
     this.path.move(ease);
     this.settleReadings(thought, ease);
+    this.assistants.update(this, dt);
     this.moveCamera(thought, ease);
   }
 
@@ -181,7 +186,7 @@ export class SteadyScene {
     const { points } = this.path;
     const drift = (points.find((p) => p.forward > 30) ?? points.at(-1))?.right ?? 0;
     this.steer += (steer - this.steer) * toward(dt, 0.25);
-    this.camera.move({ ...guide, speed: this.readings.speed, steer: this.steer, farthest, rear, drift, limit: this.farGround ? FAR.ahead : VIEW.ahead - 6, manoeuvre: this.manoeuvre }, dt);
+    this.camera.move({ ...guide, speed: this.readings.speed, steer: this.steer, farthest, rear, drift, limit: this.farGround ? FAR.ahead : VIEW.ahead - 6, manoeuvre: this.manoeuvre, focus: this.assistants.focus }, dt);
   }
 
   /** Новый ответ сети. */

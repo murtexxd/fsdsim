@@ -17,6 +17,8 @@ export interface Surroundings {
   /** Докуда сеть вообще видит, м. */
   limit: number;
   manoeuvre: Manoeuvre;
+  /** Кто-то в опасности: резко приблизиться и показать его и нашу машину, м от неё. */
+  focus: { forward: number; right: number } | null;
 }
 
 /** Что происходит с парковкой. */
@@ -50,6 +52,8 @@ const TURN = { back: -0.4, forward: 0.5, wait: 2.5 };
 const PARK = { least: 7.5, room: 4, most: 20 };
 /** Прощальный вид: низко и рядом, камера чуть покачивается вокруг машины. */
 const BYE = { ahead: 40, behind: 4.4, low: 0.05, time: 2.2, sway: 0.17, pace: 0.35 };
+/** Опасность впереди: ближе и ниже, но сверху видно, сколько до неё. room: запас за ней, м; time: за сколько секунд долетаем. */
+const DANGER = { least: 14, most: 50, room: 8, behind: 4.5, tilt: 0.12, low: 0.2, time: 0.42 };
 /** На каком расстоянии до середины перекрёстка камера начинает подниматься и где она уже сверху, м. */
 const RISE = { turn: [38, 20], straight: [30, 15] } as const;
 /** Проезжая перекрёсток прямо, смотрим почти сверху, но не совсем. */
@@ -93,10 +97,11 @@ export class EyeCamera {
   move(s: Surroundings, dt: number): void {
     const { ahead: [near, far, seconds], behind: [little, much], low } = LOOK[s.road];
     const { parking, spot, farewell } = s.manoeuvre;
+    const focus = parking || farewell !== null ? null : s.focus;
     this.noticeReverse(s.speed, dt);
     const back = this.reversing && !parking;
     const bye = farewell !== null;
-    const tilt = bye ? 0 : parking ? 1 : back ? BACK.tilt : overhead(s);
+    const tilt = bye ? 0 : focus ? DANGER.tilt : parking ? 1 : back ? BACK.tilt : overhead(s);
     const reach = Math.min(clamp(Math.max(s.speed * seconds, s.farthest + MARGIN), near, far), s.limit);
     const trail = clamp(s.rear + 4, little, much);
     const step = this.fresh ? Infinity : dt;
@@ -108,17 +113,20 @@ export class EyeCamera {
     let behind = lerp(trail, TOP.behind, tilt);
     let side = lerp(clamp(s.drift * 0.25, -4, 4), s.turn * TOP.side, tilt);
     if (bye) [ahead, behind, side] = [BYE.ahead, BYE.behind, 0];
+    else if (focus) [ahead, behind, side] = [clamp(focus.forward + DANGER.room, DANGER.least, DANGER.most), DANGER.behind, clamp(focus.right / 2, -4, 4)];
     else if (parking) {
       // Машина и место всегда целиком на экране.
       ahead = clamp((spot?.forward ?? 0) + PARK.room, PARK.least, PARK.most);
       behind = clamp(PARK.room - (spot?.forward ?? 0), PARK.least, PARK.most);
       side = clamp((spot?.right ?? 0) / 2, -5, 5);
     } else if (back) [ahead, behind, side] = [clamp(s.rear + 6, ...BACK.ahead), BACK.behind, 0];
-    this.tilt.to(tilt, bye ? BYE.time : TIME.tilt, step);
-    this.ahead.to(ahead, bye ? BYE.time : ahead > this.ahead.value ? TIME.out : TIME.in * (1 - tilt / 2), step);
-    this.behind.to(behind, bye ? BYE.time : TIME.out, step);
-    this.side.to(side, TIME.side, step);
-    this.low.to(bye ? BYE.low : back ? BACK.low : low, bye ? BYE.time : TIME.in, step);
+    // К опасности летим резко, обратно возвращаемся как обычно.
+    const snap = focus ? DANGER.time : null;
+    this.tilt.to(tilt, snap ?? (bye ? BYE.time : TIME.tilt), step);
+    this.ahead.to(ahead, snap ?? (bye ? BYE.time : ahead > this.ahead.value ? TIME.out : TIME.in * (1 - tilt / 2)), step);
+    this.behind.to(behind, snap ?? (bye ? BYE.time : TIME.out), step);
+    this.side.to(side, snap ?? TIME.side, step);
+    this.low.to(bye ? BYE.low : focus ? DANGER.low : back ? BACK.low : low, snap ?? (bye ? BYE.time : TIME.in), step);
   }
 
   /** Поворачивает взгляд к goal короткой дорогой. */

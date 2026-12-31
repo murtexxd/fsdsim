@@ -9,9 +9,10 @@ import type { SeenSlot } from '../neural/slotFinder.ts';
 import type { Readings, SteadyScene, Track } from '../neural/steadyScene.ts';
 import { COLORS, LIGHTS } from '../render/palette.ts';
 import { FAR } from '../sensors/viewGrid.ts';
+import { drawOver, drawUnder, tint, type Pen } from './assistantView.ts';
 import { GROUND, type GroundPicture } from './groundPicture.ts';
 
-const SCREEN = { back: '#101316', car: '#a9b4bd', person: '#ffb347', path: '76 154 255', slot: '110 176 255', chosen: '72 214 130', text: '#e9ebec', muted: '#98a0a6' };
+const SCREEN = { back: '#101316', car: '#a9b4bd', person: '#ffb347', path: '76 154 255', brake: [255, 160, 50], slot: '110 176 255', chosen: '72 214 130', text: '#e9ebec', muted: '#98a0a6' };
 /** Воображаемая камера. top и bottom: на какой доле экрана лежат дальний и ближний края показанной дороги; axis: где на экране ось взгляда. */
 const EYE = { top: 0.07, bottom: 0.94, axis: 0.45 };
 const LIGHT_NAMES = ['red', 'yellow', 'green'] as const;
@@ -193,25 +194,43 @@ export class PerceptionView {
     if (layers.slots) for (const s of slots) this.faded(s, () => this.drawSlot(s, s.parallel, s === this.hover ? 'hover' : 'free'));
     const { bye, yaw } = scene.camera;
     const { ctx } = this;
+    const { assistants } = scene;
     if (overlay) this.drawParking(overlay, 1 - bye.value);
     else if (scene.camera.reversing) this.drawTrail(scene.steer, 1 - Math.abs(wrapAngle(yaw.value - Math.PI)) / 0.8);
     else if (weave) this.drawWeave(weave);
-    else if (layers.path) this.drawPath(scene.path.visible);
+    else if (layers.path) this.drawPath(scene.path.visible, assistants.braking);
+    if (assistants.busy) drawUnder(this.pen, assistants);
     const own = () => {
       if (this.ownCar) this.ownCar.draw(ctx, this.eye, this.width / 2, this.height * EYE.axis, scene.steer);
       else this.drawCar({ forward: 0, right: 0, angle: 0, length: DEFAULT_VEHICLE.length, width: DEFAULT_VEHICLE.width }, COLORS.car);
     };
     // Дальние предметы рисуются первыми, ближние их перекрывают.
     const things = [
-      ...(layers.cars ? cars : []).map((b) => ({ at: this.along(b), draw: () => this.faded(b, () => this.drawCar(b, SCREEN.car)) })),
-      ...(layers.people ? people : []).map((b) => ({ at: this.along(b), draw: () => this.faded(b, () => this.drawPerson(b)) })),
+      ...(layers.cars ? cars : []).map((b) => ({ at: this.along(b), draw: () => this.faded(b, () => this.drawCar(b, tint(assistants, b, SCREEN.car))) })),
+      ...(layers.people ? people : []).map((b) => ({ at: this.along(b), draw: () => this.faded(b, () => this.drawPerson(b, tint(assistants, b, SCREEN.person))) })),
       ...(layers.lights ? lights : []).map((b) => ({ at: this.along(b), draw: () => this.faded(b, () => this.drawLight(b)) })),
       { at: 0, draw: own },
     ].sort((a, b) => b.at - a.at);
     for (const t of things) t.draw();
     if (bye.value < 0.95) this.drawStatus(scene.readings, 1 - clamp(bye.value, 0, 1));
     if (weave && !overlay) this.drawWeaveText(weave.state);
+    if (bye.value < 0.5) drawOver(this.pen, assistants);
     return true;
+  }
+
+  /** Холст и камера для ассистентов. */
+  private get pen(): Pen {
+    const { ctx, width, height } = this;
+    return {
+      ctx,
+      width,
+      height,
+      project: (forward, right, up) => this.project(forward, right, up),
+      scale: (forward, right) => {
+        const depth = this.depth(this.along({ forward, right }));
+        return depth < 1.5 ? 0 : this.focus / depth;
+      },
+    };
   }
 
   /** Ставит камеру так, чтобы на экран попало ровно столько дороги, сколько просят, под нужным наклоном. */
@@ -379,8 +398,8 @@ export class PerceptionView {
     }
   }
 
-  /** Куда сеть собирается ехать; длина по желаемой скорости. */
-  private drawPath(points: readonly PathPoint[]): void {
+  /** Куда сеть собирается ехать; длина по желаемой скорости. braking: хочет тормозить, линия желтеет. */
+  private drawPath(points: readonly PathPoint[], braking: number): void {
     const { ctx } = this;
     const left: Point[] = [];
     const right: Point[] = [];
@@ -391,8 +410,9 @@ export class PerceptionView {
     if (left.length < 2) return;
     const [from, to] = [points[0], points[points.length - 1]].map((p) => this.project(p.forward, p.right));
     const fill = ctx.createLinearGradient(...from, ...to);
-    fill.addColorStop(0, `rgb(${SCREEN.path} / 0.75)`);
-    fill.addColorStop(1, `rgb(${SCREEN.path} / 0)`);
+    const color = SCREEN.path.split(' ').map((v, i) => Math.round(lerp(+v, SCREEN.brake[i], braking))).join(' ');
+    fill.addColorStop(0, `rgb(${color} / 0.75)`);
+    fill.addColorStop(1, `rgb(${color} / 0)`);
     this.polygon([...left, ...right.reverse()], fill);
   }
 
@@ -602,17 +622,17 @@ export class PerceptionView {
     this.polygon(top, shade(color, brightness));
   }
 
-  private drawPerson(b: Blob): void {
+  private drawPerson(b: Blob, color: string): void {
     const { ctx } = this;
     const [x, feet] = this.project(b.forward, b.right);
     // Сверху человек остался бы точкой, поэтому рисуем его чуть лежащим.
     const size = (1.7 * Math.max(this.eye.cos, 0.95 * this.eye.sin) * this.focus) / this.depth(this.along(b));
     const head = feet - size;
-    ctx.fillStyle = 'rgb(255 179 71 / 0.25)';
+    ctx.fillStyle = `${color}40`;
     ctx.beginPath();
     ctx.ellipse(x, feet, size * 0.45, size * 0.2, 0, 0, Math.PI * 2);
     ctx.fill();
-    ctx.fillStyle = SCREEN.person;
+    ctx.fillStyle = color;
     ctx.beginPath();
     ctx.roundRect(x - size * 0.16, head + size * 0.27, size * 0.32, size * 0.73, size * 0.12);
     ctx.arc(x, head + size * 0.13, size * 0.12, 0, Math.PI * 2);

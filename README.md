@@ -90,6 +90,24 @@ The screen's camera moves smoothly by itself (`src/neural/eyeCamera.ts`):
 
 The camera learns about the road and the next turn from the navigator, about parking from `parkingWatch.ts`, and the rest from the network's answers. Your own car on this screen is the same model as in 3D (`src/render3d/carPortrait.ts`).
 
+Assistants on this screen warn about danger (`src/neural/assistants.ts` decides, `src/render2d/assistantView.ts` draws). They use only the network's answer as shown on the screen and the car's own speed, so they make the same mistakes as the network. They never affect driving. Turn them off with “Warn about danger” («Предупреждать об опасности») in the Vision window.
+
+| Warning | When | What you see |
+|---|---|---|
+| Lane | drifting onto a line without a planned lane change | the line blinks red |
+| Pedestrian | someone is on your path or walking onto it | the camera zooms in fast, the person blinks red |
+| Brake | only hard braking will stop you behind the car ahead | zoom, the car blinks red, the gap shrinks in bars |
+| Crossing car | a car is about to cross your path | zoom, arrows show where it is going |
+| Red light | red ahead while you are moving | a glowing stop line and the distance |
+| Cutting in | a neighbour drifts into your lane | the car turns amber, arrows lead into your lane |
+| Side taken | you or the network move towards a car beside you | waves from your side, the car blinks |
+| Catching up | a much faster car behind | arrows run along its lane |
+| Distance | less than 0.75 s to the car ahead at speed | bars between the cars, the gap in seconds |
+| Too fast | the network would drive much slower than you | the path turns orange, a suggested speed |
+| Parking sensors | parking, reversing or creeping up to something | coloured segments around the car, metres to the nearest obstacle |
+
+`src/neural/laneLines.ts` finds the lane lines in the network's marking layer, and `src/neural/sonar.ts` measures the distances for the parking sensors. A new warning is a line in `DANGERS`, a rule in `Assistants` and a drawing in `assistantView.ts`.
+
 The screen remembers what you have already passed: `src/render2d/groundPicture.ts` keeps the road and lines anchored to the city, up to 50 m around the car. The network itself does not get this memory.
 
 The network answers 10 times a second, and the answers jitter a little. `src/neural/steadyScene.ts` combines them into a calm picture: objects and the road are anchored to the ground, move with the car between answers, and corrections are played out smoothly. This hides the network's brief mistakes. To see every answer as it is, turn off “Smooth out jitter” («Сглаживать дёргания») in the Vision window. Smoothing does not affect driving.

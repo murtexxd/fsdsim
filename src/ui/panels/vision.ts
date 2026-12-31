@@ -48,6 +48,7 @@ export const visionPanel: Panel = ({ settings, session }) => {
         toggle(settings, 'seeLights', 'Светофоры'),
         toggle(settings, 'seePath', 'Куда поедет'),
       ),
+      section('Ассистенты', toggle(settings, 'assistants', 'Предупреждать об опасности'), h('p', { className: 'note' }, 'Полоса, люди, дистанция, соседи, красный свет и парктроник. Всё берётся только из ответа сети, поэтому и ошибаются они вместе с ней. На езду не влияют.')),
       section('Картинка', toggle(settings, 'smoothEyes', 'Сглаживать дёргания'), h('p', { className: 'note' }, 'Заодно линии разметки уточняются по кадрам камер. Выключи, чтобы увидеть каждый ответ сети как есть. На езду это не влияет.')),
       button('Открыть её экран крупно', () => settings.set({ view: 'net' })),
     ],

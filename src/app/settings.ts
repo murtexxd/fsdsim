@@ -60,6 +60,8 @@ export interface Values {
   seeLights: boolean;
   seePath: boolean;
   smoothEyes: boolean;
+  /** Предупреждения и парктроник на экране сети. */
+  assistants: boolean;
 }
 
 const kmh = (speed: number) => Math.round((speed * 3.6) / 5) * 5;
@@ -104,6 +106,7 @@ export const DEFAULTS: Readonly<Values> = {
   seeLights: true,
   seePath: true,
   smoothEyes: true,
+  assistants: true,
 };
 
 /** Допустимые значения списков. По ним же проверяется то, что сохранил браузер. */

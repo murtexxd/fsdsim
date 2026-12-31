@@ -5,6 +5,7 @@ import type { DrivingStyle } from '../control/style.ts';
 import { clamp, lerp, lerpAngle, type Vec2 } from '../core/math.ts';
 import { DECISION_STEPS, DT, Simulation } from '../core/simulation.ts';
 import type { Action, Pose } from '../core/vehicle.ts';
+import type { Helm } from '../neural/assistants.ts';
 import type { Profile } from '../neural/api.ts';
 import type { NeuralDriver, Thought } from '../neural/neuralDriver.ts';
 import { readScene, type Blob } from '../neural/perception.ts';
@@ -308,6 +309,13 @@ export class Session {
       }
     }
     if (best) this.parking.refine({ x: lerp(spot.x, best.x, 0.15), y: lerp(spot.y, best.y, 0.15), angle: spot.angle });
+  }
+
+  /** Чего хочет тот, кто за рулём: ассистентам экрана, чтобы не ругались на задуманное перестроение. */
+  get helm(): Helm {
+    const { neural, autopilot } = this;
+    const pilot = this.driver === 'autopilot';
+    return { net: neural !== null, row: neural ? neural.lane : pilot ? autopilot.plan.row : null, weaving: pilot && autopilot.weaving };
   }
 
   /** Путь шашек поверх экрана сети. */

@@ -6,7 +6,7 @@ import { PaintMap } from '../src/neural/paintMap.ts';
 import { SENSOR_LENSES } from '../src/render3d/cameraRig.ts';
 import { VIEW } from '../src/sensors/viewGrid.ts';
 
-const CALM: Surroundings = { road: 'city', turn: 0, distance: 60, speed: 9, steer: 0, farthest: 0, rear: 0, drift: 0, limit: 120, manoeuvre: NO_MANOEUVRE };
+const CALM: Surroundings = { road: 'city', turn: 0, distance: 60, speed: 9, steer: 0, farthest: 0, rear: 0, drift: 0, limit: 120, manoeuvre: NO_MANOEUVRE, focus: null };
 
 /** Где камера окажется, если всё долго остаётся так. */
 function settled(s: Partial<Surroundings>): EyeCamera {
