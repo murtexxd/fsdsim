@@ -9,8 +9,8 @@ import type { Light } from '../world/signals.ts';
 import { BODIES, bodyFor, carShape, glassMaterial, paintMaterial, underShade, wheelSet } from './carShape.ts';
 import { DETAIL_LAYER, SENSOR_LAYER } from './surface.ts';
 
-const MAX_CARS = 80;
-const MAX_PEDESTRIANS = 200;
+const MAX_CARS = 220;
+const MAX_PEDESTRIANS = 220;
 const MAX_LAMPS = 1500;
 /** Дальше подробных машин и людей не рисуем: их там всё равно не разглядеть, м. */
 const CAR_RANGE = 320;

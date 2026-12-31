@@ -13,15 +13,14 @@ import type { SeenSlot } from '../neural/slotFinder.ts';
 import { ParkingAssist, type Spot } from '../parking/parkingAssist.ts';
 import { Trip } from '../parking/trip.ts';
 import type { ParkingOverlay, WeaveOverlay } from '../render2d/perceptionView.ts';
-import { DEFAULT_TRAFFIC, NO_TRAFFIC, SLALOM, type SlalomFlow, type TrafficOptions } from '../traffic/types.ts';
+import { DEFAULT_TRAFFIC, SLALOM, type SlalomFlow, type TrafficOptions } from '../traffic/types.ts';
 import { generateCity } from '../world/city.ts';
-import type { Settings, Values } from './settings.ts';
+import type { Settings } from './settings.ts';
 
 /** Сколько миллисекунд кадра можно тратить на физику, прежде чем отстать от заданной скорости. */
 const PHYSICS_BUDGET_MS = 10;
 /** Сколько шагов физики можно проехать, пока сеть думает; дольше ждём её ответа. */
 const MAX_NEURAL_LAG = 2;
-const DENSITY: Record<Values['traffic'], number> = { none: 0, normal: 1, heavy: 1.8, slalom: 1 };
 
 export type DriverId = 'autopilot' | 'keyboard' | 'parking' | Profile;
 
@@ -74,6 +73,8 @@ export class Session {
   private refinedBy: Thought | null = null;
   /** Поток для шашек; ползунки меняют его на ходу. */
   private readonly flow: SlalomFlow = { ...SLALOM };
+  /** Трафик этой поездки; ползунки тоже меняют его на ходу. */
+  private readonly crowd: TrafficOptions = { ...DEFAULT_TRAFFIC };
   private needDecision = true;
   /** Шаг, на котором сеть получила кадры, или null, если она свободна. */
   private askedAt: number | null = null;
@@ -91,6 +92,7 @@ export class Session {
     this.recorder = new Recorder((message) => host.say(message));
     this.drivers = { autopilot: this.autopilot, keyboard, parking: this.parking };
     this.applyFlow();
+    this.applyCrowd();
     this.sim = this.createSimulation();
     settings.bind(['aggression', 'ruleBreaking'], () => this.applyStyle());
     settings.bind(['weaveSpeed', 'weaveGap', 'weaveRate'], () =>
@@ -102,7 +104,11 @@ export class Session {
       // Шашки умеет только автопилот, поэтому руль сразу переходит к нему.
       if (this.autopilot.weaving && this.driver !== 'autopilot') this.setDriver('autopilot');
     });
-    settings.on(['citySeed', 'citySize', 'streets', 'highway', 'country', 'violations', 'traffic'], () => this.rebuildCity());
+    settings.on(['crowdCity', 'crowdFar', 'crowdPeople', 'pace', 'bold', 'jolts', 'violations'], () => this.applyCrowd());
+    settings.on(['citySeed', 'citySize', 'streets', 'highway', 'country', 'traffic'], () => {
+      this.applyCrowd();
+      this.rebuildCity();
+    });
   }
 
   get style(): DrivingStyle {
@@ -124,14 +130,18 @@ export class Session {
   }
 
   trafficOptions(): TrafficOptions {
-    const traffic = this.settings.get('traffic');
-    const density = DENSITY[traffic];
-    if (density === 0) return NO_TRAFFIC;
+    const { settings: s } = this;
+    const violations = s.get('violations');
+    if (s.get('traffic') === 'slalom') return { ...DEFAULT_TRAFFIC, far: DEFAULT_TRAFFIC.cars, pace: 1, bold: 0, jolts: 0, violations, slalom: this.flow };
     return {
-      cars: Math.round(DEFAULT_TRAFFIC.cars * density),
-      pedestrians: Math.round(DEFAULT_TRAFFIC.pedestrians * density),
-      violations: this.settings.get('violations'),
-      slalom: traffic === 'slalom' ? this.flow : null,
+      cars: s.get('crowdCity'),
+      far: s.get('crowdFar'),
+      pedestrians: s.get('crowdPeople'),
+      pace: s.get('pace') / 100,
+      bold: s.get('bold') / 100,
+      jolts: s.get('jolts'),
+      violations,
+      slalom: null,
     };
   }
 
@@ -156,7 +166,7 @@ export class Session {
     this.trip.cancel(this.sim);
     if (this.driver === 'parking') this.setDriver(this.home);
     // С внешней стороны шоссе съездов нет: оттуда к метке не доехать.
-    do this.sim.reset(this.seed++, place || Boolean(this.trafficOptions().slalom));
+    do this.sim.reset(this.seed++, place || Boolean(this.crowd.slalom));
     while (this.sim.city.roads.isTrapped(this.sim.route.lanes[0]));
     this.recorder.nextEpisode();
     this.drivers[this.driver]?.reset();
@@ -367,7 +377,11 @@ export class Session {
   private createSimulation(): Simulation {
     const { settings: s } = this;
     const city = generateCity({ seed: s.get('citySeed'), size: s.get('citySize'), highway: s.get('highway'), country: s.get('country'), curves: s.get('streets') === 'curved' });
-    return new Simulation(city, { traffic: this.trafficOptions() });
+    return new Simulation(city, { traffic: this.crowd });
+  }
+
+  private applyCrowd(): void {
+    Object.assign(this.crowd, this.trafficOptions());
   }
 
   private applyFlow(): void {

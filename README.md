@@ -120,7 +120,7 @@ East of the city lies the countryside (`src/world/country.ts`): a ring autobahn 
 
 These roads do not lie on the street grid: each lane is its own smooth line (`src/world/line.ts`) with a height. `RoadNetwork` numbers them after the city lanes, so routes, traffic and the navigator treat them like any others. Seen from above, a car on a bridge and a car under it are at the same point; their height, `vehicle.z`, tells them apart.
 
-On the autobahn the autopilot and the network drive as fast as the car and the road allow: full throttle on straights (up to 200 km/h), slowing before curves according to tyre grip. They choose a lane using only cars that the cameras can see: on the highway and autobahn the autopilot that teaches the network ignores cars that are hidden or too far away, otherwise the network would learn to guess. After a lane change the network does not go straight back. They overtake using all three lanes, move back to the right afterwards, and get into the right lane well before an exit.
+On the autobahn the autopilot and the network drive as fast as the car and the road allow: full throttle on straights (up to about 220 km/h), slowing before curves according to tyre grip. They choose a lane using only cars that the cameras can see: on the highway and autobahn the autopilot that teaches the network ignores cars that are hidden or too far away, otherwise the network would learn to guess. After a lane change the network does not go straight back. They overtake using all three lanes, move back to the right afterwards, and get into the right lane well before an exit.
 
 The network learned from the autopilot and then corrected its own mistakes in two rounds of “the network drives, the autopilot corrects”. On the autobahn it averages 140–150 km/h, including curves and overtaking. In an exam of 24 trips of a minute and a half each there were no crashes. In the city it still runs a red light now and then.
 
@@ -157,7 +157,7 @@ With weaving on, the window shows its settings: how fast to go, how much room to
 - An off-centre hit spins the car (`src/core/collision.ts`).
 - Below 3 m/s the wheels roll without slipping, because precise parking needs that.
 
-Traffic cars use the same physics.
+Traffic cars use the same physics. Your car (`OWN_VEHICLE`) has the same size, weight and tyres but a stronger engine: 0–100 km/h in 7.3 s instead of 9.1 s, and a top speed of about 245 km/h instead of 216 km/h.
 
 ## Street shapes
 
@@ -193,7 +193,16 @@ Click any point on the large or small map: a blue marker appears there, and the 
 
 ## Traffic
 
-Cars use the same rule-based autopilot. Occasionally someone drives into the oncoming lane, runs a red light, or crosses on red or in the middle of a block. The rates are in `VIOLATION` in `src/traffic/types.ts`. Traffic exists only around your car, so its cost does not depend on the size of the city.
+Everything is set in the Traffic window. The presets are Empty («Пусто»), Normal («Обычно»), Dense («Плотно»), Rush hour («Час пик») and For weaving («Для шашек»), and the sliders under them set the exact numbers:
+
+- **Cars on the autobahn, cars in the city, people:** how many to keep around your car. At full speed about 110 cars fit on the autobahn; a slower flow is denser.
+- **Car speed («Скорость машин»):** 40–150% of the usual speed.
+- **Pushy drivers («Наглых водителей»):** the share of drivers who go faster, keep closer and cut in.
+- **Sudden braking («Резко тормозят без причины»)** and **breaking the rules («Нарушают правила»):** never, rarely or often.
+
+These change while you drive: new cars arrive from a distance. This is how to test the autopilot and the network in hard conditions. Recording examples and the exam use the same traffic, so set it back to Normal before training or comparing exam results. The presets are `CROWDS` in `src/traffic/types.ts`.
+
+Cars use the same rule-based autopilot. Someone who cannot reach the right lane before an exit drives past it, and oncoming cars let through a driver who has waited more than 20 seconds to turn left. Occasionally someone drives into the oncoming lane, runs a red light, or crosses on red or in the middle of a block. The rates are in `VIOLATION` in `src/traffic/types.ts`. Traffic exists only around your car, so its cost does not depend on the size of the city.
 
 ## Project structure
 

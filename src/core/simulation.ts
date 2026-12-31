@@ -8,7 +8,7 @@ import { Route } from '../world/route.ts';
 import { JUNCTION } from '../world/signals.ts';
 import { resolveCollisions } from './collision.ts';
 import { Rng } from './math.ts';
-import { Vehicle, type Action } from './vehicle.ts';
+import { OWN_VEHICLE, Vehicle, type Action } from './vehicle.ts';
 
 /** Шаг физики, с. Одинаков в браузере и при обучении. */
 export const DT = 1 / 60;
@@ -43,7 +43,7 @@ const CORNERS = [
 export class Simulation implements RoadUser {
   readonly id = 0;
   readonly city: City;
-  readonly vehicle = new Vehicle();
+  readonly vehicle = new Vehicle(OWN_VEHICLE);
   readonly options: SimulationOptions;
   readonly traffic: Traffic;
   readonly gps = new Gps();
@@ -125,6 +125,10 @@ export class Simulation implements RoadUser {
 
     this.onRoad = this.city.isPaved(v.x, v.y);
     this.route.project(v.x, v.y);
+    if (this.route.skipped) {
+      this.route.skipped = false;
+      if (this.destination && !this.driveTo(this.destination.lane, this.destination.offset)) this.destination = null;
+    }
     if (this.steps % GPS_STEPS === 0) {
       this.gps.measure(v);
       this.navigator.update(this.gps, this.route);

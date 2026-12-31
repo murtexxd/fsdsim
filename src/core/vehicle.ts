@@ -32,6 +32,8 @@ export interface VehicleParams {
   torque: number;
   gears: readonly number[];
   wheelRadius: number;
+  /** Какую долю сцепления передних колёс контроль тяги отдаёт разгону. */
+  traction: number;
   /** Сила сопротивления воздуха на (м/с)², Н. */
   airDrag: number;
   reverseAccel: number;
@@ -55,10 +57,14 @@ export const DEFAULT_VEHICLE: VehicleParams = {
   torque: 205,
   gears: [14.6, 8.5, 5.8, 4.35, 3.45, 2.85],
   wheelRadius: 0.31,
+  traction: 0.75,
   airDrag: 0.4,
   reverseAccel: 3,
   maxReverseSpeed: 6,
 };
+
+/** Наша машина: те же размеры и шины, что у остальных, но мотор сильнее и колёса меньше буксуют на старте. */
+export const OWN_VEHICLE: VehicleParams = { ...DEFAULT_VEHICLE, torque: 275, traction: 0.92 };
 
 export interface Pose {
   x: number;
@@ -222,7 +228,7 @@ export class Vehicle {
       front = -Math.sign(v) * Math.min(wanted * share, limitFront * 0.96);
       rear = -Math.sign(v) * Math.min(wanted * (1 - share), limitRear * 0.96);
     } else if (throttle >= 0) {
-      front = clamp(this.engineForce(this.gas), -limitFront * 0.75, limitFront * 0.75);
+      front = clamp(this.engineForce(this.gas), -limitFront * p.traction, limitFront * p.traction);
     } else {
       front = throttle * p.mass * p.reverseAccel * (1 - Math.max(-v, 0) / p.maxReverseSpeed);
     }

@@ -5,7 +5,7 @@ import { understeer, type Action } from '../core/vehicle.ts';
 import { crosses, sizable } from '../sensors/objects.ts';
 import { FAR } from '../sensors/viewGrid.ts';
 import type { RoadUser, Surroundings } from '../traffic/types.ts';
-import { AUTOBAHN } from '../world/country.ts';
+import { AUTOBAHN, type Strand } from '../world/country.ts';
 import { HIGHWAY } from '../world/highway.ts';
 import { DIR_X, DIR_Y, ROAD } from '../world/roadNetwork.ts';
 import { TURN, type Junction } from '../world/route.ts';
@@ -50,6 +50,13 @@ const SIDE_MARGIN = 0.35;
 const STOP_MARGIN = 2.2;
 /** Дальше этого машины на автобане не мешают, м: столько видно и с камеры. */
 const AUTOBAHN_SIGHT = 185;
+/** Съезд пропущен, если за столько метров до него мы ещё настолько левее правой полосы. */
+const MISSED = { left: 30, side: 1.5 };
+/** На сколько секунд вперёд смотреть, куда соседа ведёт вбок, и ближе скольких метров он считается стоящим сбоку. */
+const DRIFT_SECONDS = 1.2;
+const BESIDE = 7;
+/** Кто столько секунд не может повернуть налево, того встречные пропускают. */
+const PATIENCE = 20;
 /** Глаза передней камеры, м вперёд от центра машины. */
 const EYE = 0.6;
 /** На дугах круче этой, 1/м, автобан уже кончился: это съезд. */
@@ -120,9 +127,15 @@ export class Autopilot implements Controller {
     this.weaveManners = weaveManners(settings);
   }
 
-  setStyle(style: DrivingStyle): void {
+  setStyle(style: DrivingStyle, manner: Partial<Manners> = {}): void {
     this.style = style;
-    this.ownManners = this.manners = manners(style);
+    this.ownManners = this.manners = { ...manners(style), ...manner };
+  }
+
+  /** Машина появилась сразу в этой полосе шоссе или автобана: 0 правая. */
+  startIn(row: number): void {
+    this.row = row;
+    this.left = row > 0;
   }
 
   /** Едет ли сейчас по левой полосе шоссе. */
@@ -159,6 +172,8 @@ export class Autopilot implements Controller {
     const v = self.vehicle;
     const { plan } = this;
     const weaving = this.weaving && self.route.onHighway;
+    // В плотном потоке до съезда можно не успеть перестроиться: лучше проехать мимо, чем резать соседей.
+    if (self.route.strand?.kind === 'autobahn' && self.route.lateral < -MISSED.side && this.nextExit(self) < MISSED.left) self.route.skipExit();
     this.manners = weaving ? this.weaveManners : this.ownManners;
     this.visible = self.id === 0 && (self.route.onHighway || self.route.strand?.kind === 'autobahn') ? seenBy(self, around) : null;
     this.cutIn = this.weaving ? this.watchSides(self, around) : Infinity;
@@ -312,6 +327,8 @@ export class Autopilot implements Controller {
     const flow = [wanted, wanted, wanted];
     // Есть ли впереди справа от полосы машина, которая вот-вот может сама на неё выехать.
     const tempted = [false, false, false];
+    // Есть ли в полосе машина прямо сбоку от нас.
+    const beside = [false, false, false];
     const { length } = route.roads.country!.autobahn;
     for (const other of around.users) {
       if (other.id === self.id || (this.visible && !this.visible.has(other))) continue;
@@ -319,13 +336,16 @@ export class Autopilot implements Controller {
       if (gap === null || Math.abs(gap) > AUTOBAHN_SIGHT) continue;
       const v = other.vehicle;
       const at = rowOf(other);
+      // Кто уже поехал вбок, скоро займёт соседнюю полосу: двое не должны влезть в неё с разных сторон.
+      const soon = at - (v.speed * Math.sin(v.heading - other.route.heading) * DRIFT_SECONDS) / AUTOBAHN.laneWidth;
       const closing = Math.max(gap > 0 ? me.speed - v.speed : v.speed - me.speed, 0);
       // Вперёд хватает места, чтобы спокойно затормозить. Назад нужно больше: догоняющий может ехать намного быстрее.
       const room = 11 - 2 * aggression + closing * (gap > 0 ? 1.6 : 3.2 - 1.2 * aggression);
       for (let row = 0; row <= last; row++) {
         // Кто перестраивается, занимает обе полосы.
         if (gap > 0 && closing > 2 && gap < 25 + closing * 2.5 && Math.abs(at + 1 - row) < 0.65) tempted[row] = true;
-        if (Math.abs(at - row) > 0.65) continue;
+        if (Math.abs(at - row) > 0.65 && Math.abs(soon - row) > 0.5) continue;
+        if (Math.abs(gap) < BESIDE) beside[row] = true;
         if (Math.abs(gap) < room) free[row] = false;
         // Чем быстрее едем, тем раньше медленная машина впереди становится помехой.
         if (gap > 0) flow[row] = Math.min(flow[row], v.speed + Math.max(gap - 20, 0) / 5);
@@ -345,6 +365,10 @@ export class Autopilot implements Controller {
       if (exit > autobahnPrepare(current) + 40) this.plan.lane = 0.5 + (row - current) / 2;
       if (this.command === null && this.sinceChange < 2 - aggression) row = current;
     }
+    // Начал перестраиваться, а место заняли: пока сам ещё в прежней полосе, возвращается.
+    const mine = rowOf(self);
+    const home = clamp(Math.round(mine), 0, last);
+    if (this.command === null && beside[current] && home !== current && !beside[home]) row = home;
     this.plan.row = row;
     if (row !== this.row) {
       this.row = row;
@@ -396,6 +420,8 @@ export class Autopilot implements Controller {
       const gap = aheadOnAutobahn(self, other, length);
       if (gap === null) continue;
       const v = other.vehicle.speed;
+      // Поток встал и ждёт нас: если ждать его, не поедет никто.
+      if (gap < -me.params.length - 1.5 && v < 2) continue;
       if (gap > -10 - Math.max(v - me.speed, 0) * 3.2 && gap < 9 + Math.max(me.speed - v, 0) * 2) {
         limit = Math.min(limit, this.stopSpeed(Math.max(left, 0)), gap > 4 ? Math.max(v - 2, 0) : Infinity);
       }
@@ -553,6 +579,8 @@ export class Autopilot implements Controller {
     if (dist > 45) return Infinity;
     const light = around.signals.light(junction.node, junction.dir, around.time);
     const v = self.vehicle.speed;
+    if (junction.turn !== TURN.left || dist > 4) self.route.patience = 0;
+    else if (v < 0.5) self.route.patience += DT * this.everySteps;
     if (light === 'red' || (light === 'yellow' && (v * v) / 9 < dist + STOP_MARGIN)) {
       if (this.ignoreLights) return Infinity;
       if (this.style.violations < 0.5 || !this.crossingClear(self, junction, around)) return this.stopSpeed(dist);
@@ -560,7 +588,18 @@ export class Autopilot implements Controller {
       return Math.max(RED_ROLL, this.stopSpeed(dist));
     }
     if (junction.turn === TURN.left && this.oncoming(self, junction, around)) return this.stopSpeed(dist);
+    if (this.letsTurn(self, junction, dist, around)) return this.stopSpeed(dist);
     return Infinity;
+  }
+
+  /** Машина трафика первой стоит у линии, а встречная давно не может повернуть налево: пропускает её. */
+  private letsTurn(self: RoadUser, { node, dir, turn }: Junction, dist: number, around: Surroundings): boolean {
+    if (self.id === 0 || turn === TURN.left || dist > 3 || self.vehicle.speed > 0.5) return false;
+    return around.users.some(({ route }) => {
+      if (route.patience < PATIENCE) return false;
+      const theirs = route.nextJunction();
+      return theirs?.node === node && theirs.turn === TURN.left && theirs.dir === (dir + 2) % 4;
+    });
   }
 
   /** Перед въездом на шоссе ждёт просвета в правой полосе. */
@@ -628,6 +667,8 @@ export class Autopilot implements Controller {
       }
       if (toCenter < -6 || toCenter > 32 || side > 4.5) continue;
       if (other.route.nextJunction()?.turn === TURN.left && toCenter > 9) continue;
+      // Мы ждём давно, и он нас пропускает: стоит у своей линии.
+      if (self.route.patience > PATIENCE && other.id !== 0 && v.speed < 0.3 && toCenter > 9) continue;
       return true;
     }
     return false;
@@ -761,22 +802,24 @@ function seenBy({ vehicle: me, id }: RoadUser, { users }: Surroundings): Set<Roa
 }
 
 /** Полоса автобана, на которой машина сейчас: 0 правая, между полосами дробная. Кто разгоняется на въезде, скоро будет в правой. */
-function rowOf({ route }: RoadUser): number {
+export function rowOf({ route }: RoadUser): number {
   return route.strand!.kind === 'ramp' ? 0 : -route.lateral / AUTOBAHN.laneWidth;
 }
 
+/** Где машина на автобане, м по ходу движения. Въезд меряем от места, где он вливается; до полосы разгона он ещё не на автобане. */
+function placeInFlow({ route }: RoadUser, { kind, flow, merge, line }: Strand): number | null {
+  if (kind === 'autobahn') return flow!.at + route.along;
+  return route.along > merge - 40 ? flow!.at - (line.length - route.along) : null;
+}
+
 /** Сколько метров по автобану до другой машины, + впереди. null, если она не на нашей стороне. */
-function aheadOnAutobahn(self: RoadUser, other: RoadUser, length: number): number | null {
-  const place = ({ route }: RoadUser) => {
-    const { strand } = route;
-    if (!strand?.flow) return null;
-    if (strand.kind === 'autobahn') return strand.flow.at + route.along;
-    // Въезд меряем от места, где он вливается; до полосы разгона он ещё не на автобане.
-    return route.along > strand.merge - 40 ? strand.flow.at - (strand.line.length - route.along) : null;
-  };
-  const a = place(self);
-  const b = place(other);
-  if (a === null || b === null || self.route.strand!.flow!.way !== other.route.strand!.flow!.way) return null;
+export function aheadOnAutobahn(self: RoadUser, other: RoadUser, length: number): number | null {
+  const mine = self.route.strand;
+  const theirs = other.route.strand;
+  if (!mine?.flow || !theirs?.flow || mine.flow.way !== theirs.flow.way) return null;
+  const a = placeInFlow(self, mine);
+  const b = placeInFlow(other, theirs);
+  if (a === null || b === null) return null;
   const gap = (((b - a) % length) + length) % length;
   return gap > length / 2 ? gap - length : gap;
 }

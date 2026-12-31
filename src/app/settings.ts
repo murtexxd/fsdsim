@@ -2,7 +2,7 @@ import { CALM } from '../control/style.ts';
 import { WEAVE_DEFAULTS } from '../control/weaver.ts';
 import type { Entry } from '../parking/parkingAssist.ts';
 import { CAR_IDS, type CarId } from '../render/cars.ts';
-import { SLALOM } from '../traffic/types.ts';
+import { CROWDS, SLALOM } from '../traffic/types.ts';
 import { readStorage, writeStorage } from './storage.ts';
 
 /** Все настройки приложения в одном месте. Новая настройка: строка здесь, строка в DEFAULTS и элемент в нужном окне из src/ui/panels. */
@@ -23,7 +23,17 @@ export interface Values {
   weaveGap: number;
   weaveRate: number;
 
-  traffic: 'none' | 'normal' | 'heavy' | 'slalom';
+  /** Обычный поток или шахматный порядок на шоссе, для шашек. */
+  traffic: 'flow' | 'slalom';
+  /** Сколько машин вокруг в городе и на шоссе, сколько за городом и сколько людей. */
+  crowdCity: number;
+  crowdFar: number;
+  crowdPeople: number;
+  /** Скорость остальных машин и доля наглых водителей, %. */
+  pace: number;
+  bold: number;
+  /** Множитель внезапных торможений. */
+  jolts: number;
   /** Множитель нарушений у остальных машин и пешеходов. */
   violations: number;
   flowRow: number;
@@ -66,7 +76,13 @@ export const DEFAULTS: Readonly<Values> = {
   weaveSpeed: kmh(WEAVE_DEFAULTS.speed),
   weaveGap: WEAVE_DEFAULTS.gap,
   weaveRate: WEAVE_DEFAULTS.rate,
-  traffic: 'normal',
+  traffic: 'flow',
+  crowdCity: CROWDS.normal.cars,
+  crowdFar: CROWDS.normal.far,
+  crowdPeople: CROWDS.normal.pedestrians,
+  pace: 100,
+  bold: 0,
+  jolts: 0,
   violations: 1,
   flowRow: SLALOM.row,
   flowSpeed: kmh(SLALOM.speed),
@@ -97,7 +113,8 @@ export const CHOICES = {
   timeScale: [1, 2, 4, 16],
   car: CAR_IDS,
   entry: ['tail', 'nose'],
-  traffic: ['none', 'normal', 'heavy', 'slalom'],
+  traffic: ['flow', 'slalom'],
+  jolts: [0, 1, 4],
   violations: [0, 1, 4],
   citySize: [7, 15, 40],
   streets: ['curved', 'grid'],
@@ -110,6 +127,11 @@ export const RANGES = {
   weaveSpeed: [80, 160, 5],
   weaveGap: [0.3, 4, 0.1],
   weaveRate: [2, 5, 0.5],
+  crowdCity: [0, 100, 1],
+  crowdFar: [0, 180, 2],
+  crowdPeople: [0, 200, 10],
+  pace: [40, 150, 5],
+  bold: [0, 100, 5],
   flowRow: [16, 60, 2],
   flowSpeed: [35, 70, 5],
 } as const satisfies { [K in keyof Values]?: readonly [number, number, number] };
@@ -127,6 +149,9 @@ export class Settings {
 
   constructor() {
     const saved = readStorage<Partial<Record<Key, unknown>>>(STORAGE_KEY, {});
+    // Раньше «Пусто» и «Плотно» хранились словом, а не числами.
+    const crowd = saved.crowdCity === undefined ? CROWDS[saved.traffic as keyof typeof CROWDS] : undefined;
+    if (crowd) Object.assign(saved, { traffic: 'flow', crowdCity: crowd.cars, crowdFar: crowd.far, crowdPeople: crowd.pedestrians });
     for (const key of Object.keys(DEFAULTS) as Key[]) if (!TRANSIENT.has(key) && valid(key, saved[key])) this.write(key, saved[key] as never);
   }
 

@@ -2,7 +2,9 @@ import { bounce } from '../core/collision.ts';
 import { clamp, Rng } from '../core/math.ts';
 import { toLocal, vehicleOverlap } from '../core/obb.ts';
 import { DT } from '../core/simulation.ts';
+import { aheadOnAutobahn, rowOf } from '../control/autopilot.ts';
 import type { City } from '../world/city.ts';
+import { AUTOBAHN } from '../world/country.ts';
 import { HIGHWAY } from '../world/highway.ts';
 import type { Signals } from '../world/signals.ts';
 import { NpcCar } from './npcCar.ts';
@@ -15,6 +17,12 @@ const DESPAWN = 200;
 /** На автобане всё быстрее, поэтому машины нужны дальше. */
 const FAR_RANGE = 340;
 const FAR_DESPAWN = 400;
+/** Если машин стало слишком много, лишние исчезают дальше этого, м. */
+const SPARE = 90;
+/** Поток на автобане гуще этого расставляется сразу по всем полосам. */
+const DENSE = 30;
+/** Между машинами в одной полосе автобана при появлении: стоя и на каждый м/с скорости, м. */
+const SPACING = { still: 8, perSpeed: 0.55 };
 const PEDESTRIAN_RADIUS = 0.3;
 /** Застрявшая машина исчезает: сначала те, что далеко, потом любые, с. */
 const STUCK_FAR = 40;
@@ -33,6 +41,7 @@ export class Traffic implements Surroundings {
   yieldZone: YieldZone | null = null;
   private readonly city: City;
   private readonly ego: RoadUser;
+  /** Настройки можно менять на ходу: население подстроится само. */
   private readonly options: TrafficOptions;
   private rng = new Rng(0);
   private nextId = 1;
@@ -55,7 +64,7 @@ export class Traffic implements Surroundings {
     this.users = [this.ego];
     const { slalom } = this.options;
     if (slalom) for (let x = -2 * slalom.row; x < RANGE; x += slalom.row) if (Math.abs(x) > 14) this.spawnRow(x, slalom);
-    for (let i = 0; i < this.options.cars * 4 && this.cars.length < this.options.cars; i++) this.spawnCar(18);
+    for (let i = 0; i < this.wanted * 4 && this.cars.length < this.wanted; i++) this.spawnCar(18);
     for (let i = 0; i < this.options.pedestrians * 4 && this.pedestrians.length < this.options.pedestrians; i++) {
       this.spawnPedestrian(8);
     }
@@ -63,9 +72,8 @@ export class Traffic implements Surroundings {
 
   step(stepIndex: number): void {
     this.time += DT;
-    const { violations } = this.options;
-    for (const car of this.cars) car.step(this, stepIndex, violations);
-    for (const p of this.pedestrians) p.step(DT, this.time, this.users, violations);
+    for (const car of this.cars) car.step(this, stepIndex, this.options);
+    for (const p of this.pedestrians) p.step(DT, this.time, this.users, this.options.violations);
     if (stepIndex % 30 === 0) this.repopulate();
   }
 
@@ -100,21 +108,37 @@ export class Traffic implements Surroundings {
     return hits;
   }
 
+  /** Сколько машин держать вокруг нас на этой дороге. */
+  private get wanted(): number {
+    const { cars, far = cars } = this.options;
+    return this.ego.route.strand ? far : cars;
+  }
+
+  /** Убирает лишних, начиная с самых далёких. Кого видно вблизи, те уезжают сами, если только трафик не выключили совсем. */
+  private thin<T>(all: T[], wanted: number, place: (one: T) => { x: number; y: number }): T[] {
+    if (all.length <= wanted) return all;
+    if (wanted === 0) return [];
+    const order = all.map((one) => ({ one, far: this.distance(place(one)) })).sort((a, b) => a.far - b.far);
+    return order.filter(({ far }, i) => i < wanted || far < SPARE).map(({ one }) => one);
+  }
+
   private repopulate(): void {
     const despawn = this.ego.route.strand ? FAR_DESPAWN : DESPAWN;
     this.cars = this.cars.filter(
       (c) => this.distance(c.vehicle) < despawn && c.idle < (this.distance(c.vehicle) > 50 ? STUCK_FAR : STUCK_NEAR),
     );
-    this.pedestrians = this.pedestrians.filter((p) => this.distance(p) < DESPAWN);
+    if (!this.options.slalom) this.cars = this.thin(this.cars, this.wanted, (c) => c.vehicle);
+    this.pedestrians = this.thin(this.pedestrians.filter((p) => this.distance(p) < DESPAWN), this.options.pedestrians, (p) => p);
     this.users = [this.ego, ...this.cars];
     if (this.options.slalom) this.refillRows(this.options.slalom);
-    if (this.cars.length < this.options.cars) this.spawnCar(this.ego.route.strand ? Math.max(90, this.ego.vehicle.speed * 4.5) : 90);
+    // Чем больше не хватает, тем быстрее подвозим: на скорости густой поток иначе не успевал бы набраться.
+    for (let i = this.cars.length; i < this.wanted; i += 12) this.spawnCar(this.ego.route.strand ? Math.max(90, this.ego.vehicle.speed * 4.5) : 90);
     for (let i = this.pedestrians.length; i < this.options.pedestrians; i++) this.spawnPedestrian(60);
   }
 
   private spawnCar(minDistance: number): void {
     if (this.ego.route.strand) {
-      this.spawnFar(minDistance);
+      if (this.wanted <= DENSE || this.rng.chance(0.15) || !this.spawnInFlow(minDistance)) this.spawnFar(minDistance);
       return;
     }
     const { rng } = this;
@@ -131,6 +155,42 @@ export class Traffic implements Surroundings {
     const car = new NpcCar(this.nextId++, roads, lane, at, new Rng(rng.int(2 ** 31)), slalom, rng.chance(0.5));
     this.cars.push(car);
     this.users.push(car);
+  }
+
+  /** Густой поток: ставит машину на автобан в любую полосу, где есть просвет. false, если мы не на автобане. */
+  private spawnInFlow(minDistance: number): boolean {
+    const { rng, ego } = this;
+    const { roads } = this.city;
+    const { strand } = ego.route;
+    if (strand?.kind !== 'autobahn') return false;
+    const { length } = roads.country!.autobahn;
+    const ours = rng.chance(0.65);
+    const ahead = rng.range(minDistance, FAR_RANGE) * (rng.chance(0.6) ? 1 : -1);
+    const mine = strand.flow!.at + ego.route.along + ahead;
+    const at = roads.country!.onAutobahn(ours ? strand.flow!.way : 1 - strand.flow!.way, ours ? mine : length - mine);
+    if (!at) return true;
+    const car = new NpcCar(this.nextId, roads, at.lane, at.offset, new Rng(rng.int(2 ** 31)));
+    const row = rng.int(AUTOBAHN.lanes);
+    const usual = 24 * (this.options.pace ?? 1);
+    let speed = usual;
+    let nearest = 60;
+    for (const other of this.users) {
+      const gap = other.route.strand ? aheadOnAutobahn(car, other, length) : null;
+      if (gap === null || Math.abs(rowOf(other) - row) > 0.7) continue;
+      const theirs = Math.max(other.vehicle.speed, 0);
+      const room = SPACING.still + SPACING.perSpeed * Math.min(theirs, usual);
+      if (Math.abs(gap) < room) return true;
+      // Вливается со скоростью того, за кем встаёт: в пробке все уже едут медленно.
+      if (gap > 0 && gap < nearest) {
+        nearest = gap;
+        speed = Math.min(usual, theirs + (gap - room) * 0.3);
+      }
+    }
+    car.startIn(row, speed);
+    this.nextId++;
+    this.cars.push(car);
+    this.users.push(car);
+    return true;
   }
 
   /** За городом: на автобане и Landstraßen вокруг нас. */

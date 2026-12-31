@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { DT } from '../src/core/simulation.ts';
-import { Vehicle, type Action } from '../src/core/vehicle.ts';
+import { DEFAULT_VEHICLE, OWN_VEHICLE, Vehicle, type Action } from '../src/core/vehicle.ts';
 
 function run(v: Vehicle, seconds: number, action: Action | ((t: number) => Action), onRoad = true): void {
   for (let i = 0; i < seconds / DT; i++) v.step(typeof action === 'function' ? action(i * DT) : action, onRoad, DT);
@@ -29,6 +29,21 @@ test('физика: разгон, торможение и максимальна
   run(v, 90, { steer: 0, throttle: 1 });
   assert.ok(v.speed * 3.6 > 165 && v.speed * 3.6 < 225, `максимум ${(v.speed * 3.6).toFixed(0)} км/ч`);
   console.log(`0-100 за ${time.toFixed(1)} с, максимум ${(v.speed * 3.6).toFixed(0)} км/ч`);
+});
+
+test('физика: наша машина быстрее остальных, но тормозит и поворачивает так же', () => {
+  const sprint = (v: Vehicle) => {
+    let time = 0;
+    for (; v.speed < 100 / 3.6; time += DT) run(v, DT, { steer: 0, throttle: 1 });
+    return time;
+  };
+  const own = new Vehicle(OWN_VEHICLE);
+  const time = sprint(own);
+  assert.ok(time > 6 && time < sprint(new Vehicle()) - 1.2, `до сотни ${time.toFixed(1)} с`);
+  run(own, 90, { steer: 0, throttle: 1 });
+  assert.ok(own.speed * 3.6 > 230 && own.speed * 3.6 < 255, `максимум ${(own.speed * 3.6).toFixed(0)} км/ч`);
+  console.log(`наша: 0-100 за ${time.toFixed(1)} с, максимум ${(own.speed * 3.6).toFixed(0)} км/ч`);
+  for (const key of ['length', 'width', 'wheelbase', 'gripRoad', 'mass'] as const) assert.equal(OWN_VEHICLE[key], DEFAULT_VEHICLE[key]);
 });
 
 test('физика: в повороте держит не больше предела шин и на пределе сносит наружу', () => {

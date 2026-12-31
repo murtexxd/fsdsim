@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { CROWDS } from '../src/traffic/types.ts';
 import { CHOICES, DEFAULTS, RANGES, Settings } from '../src/app/settings.ts';
 
 function withStorage(saved: string | null, run: (store: Map<string, string>) => void): void {
@@ -18,10 +19,10 @@ test('значения по умолчанию допустимы', () => {
 
 test('настройки переживают перезагрузку, а испорченные не мешают запуску', () => {
   withStorage(null, () => {
-    new Settings().set({ aggression: 0.5, traffic: 'heavy', timeScale: 16, car: 'bmw' });
+    new Settings().set({ aggression: 0.5, traffic: 'slalom', timeScale: 16, car: 'bmw' });
     const next = new Settings();
     assert.equal(next.get('aggression'), 0.5);
-    assert.equal(next.get('traffic'), 'heavy');
+    assert.equal(next.get('traffic'), 'slalom');
     assert.equal(next.get('timeScale'), 1);
     assert.equal(next.get('car'), 'bmw');
   });
@@ -32,6 +33,12 @@ test('настройки переживают перезагрузку, а ис�
     assert.equal(s.get('car'), DEFAULTS.car);
     assert.equal(s.get('citySize'), DEFAULTS.citySize);
     assert.equal(s.get('citySeed'), 3);
+  });
+  // Сохранённое прежней версией «Плотно» остаётся плотным.
+  withStorage('{"traffic":"heavy"}', () => {
+    const s = new Settings();
+    assert.equal(s.get('traffic'), 'flow');
+    assert.equal(s.get('crowdFar'), CROWDS.heavy.far);
   });
   withStorage('не json', () => assert.equal(new Settings().get('citySeed'), DEFAULTS.citySeed));
 });

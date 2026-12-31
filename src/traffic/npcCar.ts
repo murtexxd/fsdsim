@@ -1,13 +1,18 @@
 import { Autopilot } from '../control/autopilot.ts';
 import { throttleFor } from '../control/controller.ts';
-import { CALM } from '../control/style.ts';
+import { CALM, type Manners } from '../control/style.ts';
 import { clamp, type Rng } from '../core/math.ts';
 import { DECISION_STEPS, DT } from '../core/simulation.ts';
 import { Vehicle, type Action } from '../core/vehicle.ts';
 import type { RoadNetwork } from '../world/roadNetwork.ts';
 import { ROAD } from '../world/roadNetwork.ts';
 import { Route, type Junction } from '../world/route.ts';
-import { VIOLATION, type RoadUser, type SlalomFlow, type Surroundings } from './types.ts';
+import { AUTOBAHN } from '../world/country.ts';
+import { JOLT, VIOLATION, type RoadUser, type SlalomFlow, type Surroundings, type TrafficOptions } from './types.ts';
+
+/** Когда машин больше CROWD, каждая следит только за теми, кто ближе NEARBY, м. */
+const CROWD = 45;
+const NEARBY = 150;
 
 /** Машина трафика на автопилоте по правилам, которая изредка эти правила нарушает. */
 export class NpcCar implements RoadUser {
@@ -25,6 +30,12 @@ export class NpcCar implements RoadUser {
   wrongWayTime = 0;
   action: Action = { steer: 0, throttle: 0 };
   private readonly pilot: Autopilot;
+  /** Обычные скорости этого водителя, м/с. */
+  private readonly speeds: Pick<Manners, 'cruiseSpeed' | 'highwaySpeed' | 'autobahnSpeed' | 'landSpeed'>;
+  /** Под какие настройки трафика водитель уже подстроился. */
+  private temper = { pace: 1, bold: 0 };
+  /** Сколько ещё секунд тормозит ни с того ни с сего. */
+  private jolt = 0;
   private readonly rng: Rng;
   private judged: Junction | null = null;
   private readonly slalom: SlalomFlow | null;
@@ -39,7 +50,8 @@ export class NpcCar implements RoadUser {
     const cruiseSpeed = rng.range(7.5, 11);
     // На шоссе быстрые и медленные машины различаются сильнее, поэтому есть кого обгонять.
     const highwaySpeed = 17 + (cruiseSpeed - 7.5) * 2;
-    this.pilot = new Autopilot(CALM, { cruiseSpeed, highwaySpeed, autobahnSpeed: highwaySpeed * 1.28, landSpeed: highwaySpeed * 0.88 });
+    this.speeds = { cruiseSpeed, highwaySpeed, autobahnSpeed: highwaySpeed * 1.28, landSpeed: highwaySpeed * 0.88 };
+    this.pilot = new Autopilot(CALM, this.speeds);
     this.route = new Route(roads, lane, offset);
     this.slalom = slalom;
     this.extendRoute();
@@ -75,7 +87,19 @@ export class NpcCar implements RoadUser {
     }
   }
 
-  step(around: Surroundings, stepIndex: number, violations: number): void {
+  /** Переставляет только что появившуюся машину в эту полосу автобана: 0 правая. */
+  startIn(row: number, speed: number): void {
+    const v = this.vehicle;
+    this.pilot.startIn(row);
+    v.x += Math.sin(v.heading) * row * AUTOBAHN.laneWidth;
+    v.y -= Math.cos(v.heading) * row * AUTOBAHN.laneWidth;
+    v.speed = speed;
+    this.prevX = v.x;
+    this.prevY = v.y;
+    this.route.project(v.x, v.y);
+  }
+
+  step(around: Surroundings, stepIndex: number, options: TrafficOptions): void {
     const v = this.vehicle;
     this.prevX = v.x;
     this.prevY = v.y;
@@ -84,18 +108,54 @@ export class NpcCar implements RoadUser {
     this.prevSlope = v.slope;
     // Решения разных машин разнесены по шагам, чтобы нагрузка была ровной.
     if ((stepIndex + this.id) % DECISION_STEPS === 0) {
-      this.misbehave(violations);
+      this.misbehave(options.violations);
       if (this.inFlow) this.keepPattern(around, this.slalom!);
-      this.action = this.makeRoom(around) ?? this.pilot.drive(this, around);
+      else this.adapt(options.pace ?? 1, options.bold ?? 0);
+      this.action = this.makeRoom(around) ?? this.pilot.drive(this, this.nearby(around));
+      if (options.jolts) this.brakeSuddenly(options.jolts);
     }
     v.step(this.action, true, DT);
-    this.route.roads.settle(v);
+    // Автобан весь на нулевой высоте, искать её под каждой машиной незачем.
+    if (v.z !== 0 || this.route.strand?.kind !== 'autobahn') this.route.roads.settle(v);
     this.route.project(v.x, v.y);
     if (this.route.remaining < 100) {
       this.extendRoute();
       this.route.trim();
     }
     this.idle = Math.abs(v.speed) < 0.3 ? this.idle + DT : 0;
+  }
+
+  /** В густом потоке водитель смотрит только на тех, кто рядом: иначе каждая машина сверялась бы с каждой. */
+  private nearby(around: Surroundings): Surroundings {
+    if (around.users.length <= CROWD) return around;
+    const { x, y } = this.vehicle;
+    const users = around.users.filter(({ vehicle: o }) => (o.x - x) ** 2 + (o.y - y) ** 2 < NEARBY ** 2);
+    const { time, signals, pedestrians, yieldZone } = around;
+    return { time, signals, pedestrians, yieldZone, users };
+  }
+
+  /** Настройки трафика меняются на ходу. Кто наглый, решает сама машина: с ростом доли к прежним добавляются новые. */
+  private adapt(pace: number, bold: number): void {
+    if (pace === this.temper.pace && bold === this.temper.bold) return;
+    this.temper = { pace, bold };
+    const trait = (this.tint * 97) % 1;
+    const aggression = trait < bold ? 0.5 + 0.5 * ((this.tint * 989) % 1) : 0;
+    const faster = pace * (1 + 0.25 * aggression);
+    const { cruiseSpeed, highwaySpeed, autobahnSpeed, landSpeed } = this.speeds;
+    this.pilot.setStyle(
+      { aggression, violations: 0 },
+      { cruiseSpeed: cruiseSpeed * faster, highwaySpeed: highwaySpeed * faster, autobahnSpeed: autobahnSpeed * faster, landSpeed: landSpeed * faster },
+    );
+  }
+
+  /** Изредка бьёт по тормозам без причины. */
+  private brakeSuddenly(jolts: number): void {
+    const { rng, vehicle: v } = this;
+    const dt = DT * DECISION_STEPS;
+    if (this.jolt <= 0 && v.speed > 6 && rng.chance(JOLT.rate * jolts * dt)) this.jolt = rng.range(...JOLT.seconds);
+    if (this.jolt <= 0) return;
+    this.jolt = v.speed > 3 ? this.jolt - dt : 0;
+    this.action = { steer: this.action.steer, throttle: Math.min(this.action.throttle, -JOLT.brake) };
   }
 
   private extendRoute(): void {

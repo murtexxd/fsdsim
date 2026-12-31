@@ -68,6 +68,11 @@ export class Route {
     this.addLane(startLane, Math.min(startOffset, roads.pitch - roads.inset(roads.laneEnd(startLane)) - 1));
   }
 
+  /** Сколько секунд стоим у перекрёстка и ждём, чтобы повернуть налево. */
+  patience = 0;
+  /** Съезд проехали мимо: прежняя цель маршрута больше не на нём. */
+  skipped = false;
+
   get onHighway(): boolean {
     return this.fast[this.index];
   }
@@ -164,6 +169,19 @@ export class Route {
       if (d < bestDist) [best, bestDist] = [this.ss[k], d];
     }
     return best;
+  }
+
+  /** Не успели в правую полосу до съезда: маршрут идёт дальше по автобану. false, если съезда впереди нет. */
+  skipExit(): boolean {
+    const { roads, lane } = this;
+    if (roads.strand(this.lanes[lane + 1])?.kind !== 'ramp') return false;
+    this.cut(lane);
+    for (let i = 0; i < 2; i++) {
+      const last = this.lanes[this.lanes.length - 1];
+      this.append(roads.nextLanes(last).find((next) => roads.strand(next)?.kind === 'autobahn')!);
+    }
+    this.skipped = true;
+    return true;
   }
 
   /** Отрезает всё после участка keep. */

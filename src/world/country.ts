@@ -306,6 +306,17 @@ export class Country {
     return null;
   }
 
+  /** Полоса автобана в at метрах по ходу движения в эту сторону. */
+  onAutobahn(way: number, at: number): { lane: number; offset: number } | null {
+    const { length } = this.autobahn;
+    for (const { id, kind, flow, line } of this.strands) {
+      if (kind !== 'autobahn' || flow!.way !== way) continue;
+      const offset = (((at - flow!.at) % length) + length) % length;
+      if (offset < line.length) return { lane: id, offset };
+    }
+    return null;
+  }
+
   private add(kind: StrandKind, line: Line, turn: number): Strand {
     const strand: Strand = { id: this.base + this.strands.length, kind, line, turn, next: [], yields: [], flow: null, merge: Infinity };
     this.strands.push(strand);
