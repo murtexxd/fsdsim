@@ -57,6 +57,8 @@ export class PerceptionView {
   private readonly ctx: CanvasRenderingContext2D;
   private readonly scene: SteadyScene;
   private readonly ground: GroundPicture;
+  /** Цвет нашей машины. */
+  carColor: string = COLORS.car;
   /** Перерисовать, даже если картина не изменилась. */
   private stale = true;
   /** Место под курсором. */
@@ -168,7 +170,7 @@ export class PerceptionView {
       ...(layers.cars ? cars : []).map((b) => ({ at: b.forward, draw: () => this.faded(b, () => this.drawCar(b, SCREEN.car)) })),
       ...(layers.people ? people : []).map((b) => ({ at: b.forward, draw: () => this.faded(b, () => this.drawPerson(b)) })),
       ...(layers.lights ? lights : []).map((b) => ({ at: b.forward, draw: () => this.faded(b, () => this.drawLight(b)) })),
-      { at: 0, draw: () => this.drawCar({ forward: 0, right: 0, angle: 0, length: DEFAULT_VEHICLE.length, width: DEFAULT_VEHICLE.width }, COLORS.car) },
+      { at: 0, draw: () => this.drawCar({ forward: 0, right: 0, angle: 0, length: DEFAULT_VEHICLE.length, width: DEFAULT_VEHICLE.width }, this.carColor) },
     ].sort((a, b) => b.at - a.at);
     for (const t of things) t.draw();
     this.drawStatus(scene.readings);

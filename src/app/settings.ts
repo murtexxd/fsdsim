@@ -1,6 +1,7 @@
 import { CALM } from '../control/style.ts';
 import { WEAVE_DEFAULTS } from '../control/weaver.ts';
 import type { Entry } from '../parking/parkingAssist.ts';
+import { CAR_IDS, type CarId } from '../render/cars.ts';
 import { SLALOM } from '../traffic/types.ts';
 import { readStorage, writeStorage } from './storage.ts';
 
@@ -10,6 +11,8 @@ export interface Values {
   /** Что показывает вид «Глазами сети»: что сеть поняла или что она получает на вход. */
   eyes: 'scene' | 'input';
   timeScale: number;
+  /** На какой машине едем: меняется вид и салон, но не физика. */
+  car: CarId;
   entry: Entry;
 
   aggression: number;
@@ -55,6 +58,7 @@ export const DEFAULTS: Readonly<Values> = {
   view: '3d',
   eyes: 'scene',
   timeScale: 1,
+  car: 'classic',
   entry: 'tail',
   aggression: CALM.aggression,
   ruleBreaking: CALM.violations,
@@ -91,6 +95,7 @@ export const CHOICES = {
   view: ['3d', 'cab', '2d', 'net'],
   eyes: ['scene', 'input'],
   timeScale: [1, 2, 4, 16],
+  car: CAR_IDS,
   entry: ['tail', 'nose'],
   traffic: ['none', 'normal', 'heavy', 'slalom'],
   violations: [0, 1, 4],

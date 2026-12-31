@@ -1,7 +1,9 @@
 import * as THREE from 'three';
 import type { Pose, VehicleParams } from '../core/vehicle.ts';
+import { CARS, type CarId } from '../render/cars.ts';
 import { COLORS } from '../render/palette.ts';
 import { carShape, glassMaterial, paintMaterial, underShade, WHEEL, wheelShape } from './carShape.ts';
+import { caliper, sportShape, sportWheel } from './sportShape.ts';
 import { DETAIL_LAYER, SENSOR_LAYER } from './surface.ts';
 
 const WHEEL_RADIUS = WHEEL;
@@ -15,10 +17,18 @@ export class CarMesh {
   readonly cabin = new THREE.Group();
   private readonly steered: THREE.Object3D[] = [];
   private readonly wheels: THREE.Object3D[] = [];
+  /** Стойки колёс: поворачиваются, но не крутятся. */
+  private readonly pivots: { group: THREE.Group; wheel: THREE.Group; side: number }[] = [];
+  /** То, что видит человек: меняется вместе с выбранной машиной. Камеры сети всегда видят простую. */
+  private readonly shown: THREE.Mesh[] = [];
+  private readonly paint = paintMaterial();
+  private readonly glass = glassMaterial();
+  private readonly matte = new THREE.MeshLambertMaterial({ vertexColors: true });
+  private readonly brake = new THREE.MeshLambertMaterial({ color: '#a81414' });
   private lastX = 0;
   private lastZ = 0;
 
-  constructor(params: VehicleParams) {
+  constructor(params: VehicleParams, model: CarId) {
     const { length: L, width: W, wheelbase } = params;
     const box = (w: number, h: number, d: number, color: string, x: number, y: number, z = 0, parent: THREE.Group = this.body) => {
       const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), new THREE.MeshLambertMaterial({ color }));
@@ -38,14 +48,8 @@ export class CarMesh {
       box(0.06, 0.16, 0.4, '#a81414', -L / 2, 0.68, side * 0.6);
     }
 
-    const shape = carShape('sedan');
-    const paint = paintMaterial(COLORS.car);
-    const matte = new THREE.MeshLambertMaterial({ vertexColors: true });
-    this.body.add(this.fine(openTop(shape.body), paint), this.fine(shape.trim, matte), this.fine(shape.brake, new THREE.MeshLambertMaterial({ color: '#a81414' })));
-    this.cabin.add(this.fine(shape.roof, paint), this.fine(shape.glass, glassMaterial()), this.fine(shape.mirrors, matte));
-
     const shade = underShade();
-    const below = this.fine(shade.geometry, shade.material);
+    const below = fine(shade.geometry, shade.material);
     below.castShadow = false;
     this.root.add(below);
 
@@ -60,21 +64,49 @@ export class CarMesh {
         const wheel = new THREE.Group();
         const simple = [new THREE.Mesh(tire, dark), new THREE.Mesh(rim, light)];
         for (const mesh of simple) mesh.layers.set(SENSOR_LAYER);
-        wheel.add(...simple, this.fine(wheelShape(side, 40), matte));
+        wheel.add(...simple);
         pivot.add(wheel);
         this.root.add(pivot);
         this.wheels.push(wheel);
+        this.pivots.push({ group: pivot, wheel, side });
         if (front > 0) this.steered.push(pivot);
       }
     }
+    this.show(model);
   }
 
-  /** Деталь, которую видит только человек. */
-  private fine(geometry: THREE.BufferGeometry, material: THREE.Material): THREE.Mesh {
-    const mesh = new THREE.Mesh(geometry, material);
-    mesh.layers.set(DETAIL_LAYER);
-    mesh.castShadow = true;
-    return mesh;
+  /** Меняет машину для человека. Размеры для столкновений и кадры сети остаются прежними. */
+  show(model: CarId): void {
+    for (const mesh of this.shown) {
+      mesh.removeFromParent();
+      mesh.geometry.dispose();
+    }
+    this.shown.length = 0;
+    const put = (parent: THREE.Object3D, geometry: THREE.BufferGeometry, material: THREE.Material) => {
+      const mesh = fine(geometry, material);
+      parent.add(mesh);
+      this.shown.push(mesh);
+      return mesh;
+    };
+    this.paint.color.set(CARS[model].color);
+    const sport = model === 'classic' ? null : sportShape(model);
+    const shape = sport ?? carShape('sedan');
+    put(this.body, sport ? shape.body : openTop(shape.body), this.paint);
+    put(this.body, shape.trim, this.matte);
+    put(this.body, shape.brake, this.brake);
+    put(this.cabin, shape.roof, this.paint);
+    put(this.cabin, shape.glass, this.glass);
+    put(this.cabin, shape.mirrors, this.matte);
+    for (const { group, wheel, side } of this.pivots) {
+      if (!sport) {
+        put(wheel, wheelShape(side, 40), this.matte);
+        continue;
+      }
+      // Стойка стоит на месте простого колеса, а подробное сдвигается к краю арки.
+      const out = side * sport.wheel.track - group.position.z;
+      put(wheel, sportWheel(side, sport.wheel), this.matte).position.z = out;
+      put(group, caliper(side, sport.wheel.caliper), this.matte).position.z = out;
+    }
   }
 
   /** Крен вправо и подъём носа, рад. */
@@ -93,6 +125,14 @@ export class CarMesh {
     for (const w of this.wheels) w.rotation.z -= (forward / WHEEL_RADIUS) % (Math.PI * 2);
     this.root.updateMatrixWorld();
   }
+}
+
+/** Деталь, которую видит только человек. */
+function fine(geometry: THREE.BufferGeometry, material: THREE.Material): THREE.Mesh {
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.layers.set(DETAIL_LAYER);
+  mesh.castShadow = true;
+  return mesh;
 }
 
 /** Убирает крышку кузова под кабиной: снаружи её не видно, а в салоне она закрывала бы пол. */

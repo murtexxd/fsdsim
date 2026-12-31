@@ -54,6 +54,22 @@ export function choice<K extends keyof typeof CHOICES>(settings: Settings, key: 
   return h('div', { className: 'field' }, h('span', { className: 'field-head' }, label), el);
 }
 
+/** Список карточек с цветом, названием и пояснением, из которых выбрана одна. */
+export function cards<K extends keyof typeof CHOICES>(settings: Settings, key: K, items: Record<(typeof CHOICES)[K][number] & PropertyKey, { label: string; about: string; color: string }>, label: string): HTMLElement {
+  type Value = (typeof CHOICES)[K][number];
+  const buttons = (CHOICES[key] as readonly Value[]).map((value) => {
+    const { label, about, color } = items[value as Value & PropertyKey];
+    const swatch = h('i');
+    swatch.style.background = color;
+    return { value, el: h('button', { type: 'button', onclick: () => settings.set({ [key]: value }) }, swatch, h('span', {}, label, h('small', {}, about))) };
+  });
+  settings.bind([key], () => buttons.forEach(({ value, el }) => el.setAttribute('aria-pressed', String(settings.get(key) === value))));
+  const list = h('div', { className: 'cards' }, ...buttons.map(({ el }) => el));
+  list.setAttribute('role', 'group');
+  list.setAttribute('aria-label', label);
+  return list;
+}
+
 export function button(label: string, run: () => void, className = ''): HTMLButtonElement {
   return h('button', { type: 'button', className, onclick: run }, label);
 }

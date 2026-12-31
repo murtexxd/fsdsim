@@ -8,6 +8,7 @@ import { GpsView } from '../render2d/gpsView.ts';
 import { MapView } from '../render2d/mapView.ts';
 import { GroundPicture } from '../render2d/groundPicture.ts';
 import { PerceptionView, type WeaveOverlay } from '../render2d/perceptionView.ts';
+import { CARS } from '../render/cars.ts';
 import { CAMERA_IDS, type CameraId } from '../render3d/cameraRig.ts';
 import { SceneView, type Rect } from '../render3d/sceneView.ts';
 import { Lidar } from '../sensors/lidar.ts';
@@ -49,7 +50,7 @@ export class Stage {
 
   constructor(settings: Settings, sim: Simulation, host: StageHost) {
     this.settings = settings;
-    this.scene = new SceneView(byId<HTMLCanvasElement>('scene'), sim, this.lidar);
+    this.scene = new SceneView(byId<HTMLCanvasElement>('scene'), sim, this.lidar, settings.get('car'));
     this.bigMap = new MapView(byId<HTMLCanvasElement>('big-map'), 7, host.goTo);
     this.miniMap = new MapView(byId<HTMLCanvasElement>('mini-map'), 1.6, host.goTo);
     this.bigEyes = new PerceptionView(byId<HTMLCanvasElement>('big-eyes'), this.steady, this.ground, host.park);
@@ -59,6 +60,11 @@ export class Stage {
     this.dashEyes.resize(DASH, 2);
     this.scene.addScreen(dash);
 
+    settings.bind(['car'], () => {
+      const car = settings.get('car');
+      this.scene.setCar(car);
+      for (const v of [this.bigMap, this.miniMap, ...this.eyes]) v.carColor = CARS[car].color;
+    });
     settings.bind(['showLidar'], () => (this.scene.showLidar = this.bigMap.showLidar = this.miniMap.showLidar = settings.get('showLidar')));
     settings.bind(['seeGround', 'seeCars', 'seePeople', 'seeSlots', 'seeLights', 'seePath'], () => {
       const layers = {

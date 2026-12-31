@@ -202,7 +202,7 @@ export function carShape(kind: BodyKind): CarShape {
 }
 
 /** Номер: синяя полоска слева и чёрные знаки. */
-function plate(m: Model, x: number, y: number, out: number): void {
+export function plate(m: Model, x: number, y: number, out: number): void {
   m.box('#1b1e20', 0.02, 0.13, 0.55, x - out * 0.012, y, 0).box('#f3f4f1', 0.02, 0.11, 0.52, x, y, 0);
   const at = (z: number) => -out * z;
   m.box('#2450a8', 0.022, 0.11, 0.045, x + out * 0.0005, y, at(-0.2375));

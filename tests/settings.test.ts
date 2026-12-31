@@ -18,16 +18,18 @@ test('значения по умолчанию допустимы', () => {
 
 test('настройки переживают перезагрузку, а испорченные не мешают запуску', () => {
   withStorage(null, () => {
-    new Settings().set({ aggression: 0.5, traffic: 'heavy', timeScale: 16 });
+    new Settings().set({ aggression: 0.5, traffic: 'heavy', timeScale: 16, car: 'bmw' });
     const next = new Settings();
     assert.equal(next.get('aggression'), 0.5);
     assert.equal(next.get('traffic'), 'heavy');
     assert.equal(next.get('timeScale'), 1);
+    assert.equal(next.get('car'), 'bmw');
   });
-  withStorage('{"aggression":7,"traffic":"лоси","citySize":"7","citySeed":3}', () => {
+  withStorage('{"aggression":7,"traffic":"лоси","car":"трактор","citySize":"7","citySeed":3}', () => {
     const s = new Settings();
     assert.equal(s.get('aggression'), DEFAULTS.aggression);
     assert.equal(s.get('traffic'), DEFAULTS.traffic);
+    assert.equal(s.get('car'), DEFAULTS.car);
     assert.equal(s.get('citySize'), DEFAULTS.citySize);
     assert.equal(s.get('citySeed'), 3);
   });

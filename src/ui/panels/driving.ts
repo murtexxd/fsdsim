@@ -1,5 +1,6 @@
 import { STYLES } from '../../control/style.ts';
-import { defaultsButton, section, segmented, slider, toggle } from '../controls.ts';
+import { CARS } from '../../render/cars.ts';
+import { cards, defaultsButton, section, segmented, slider, toggle } from '../controls.ts';
 import { h } from '../dom.ts';
 import type { Panel } from './types.ts';
 
@@ -35,6 +36,7 @@ export const drivingPanel: Panel = ({ settings }) => {
     title: 'Вождение',
     icon: 'drive',
     content: [
+      section('Машина', cards(settings, 'car', CARS, 'Машина'), h('p', { className: 'note' }, 'Меняется вид и салон. Едут все одинаково, и сеть разницы не видит.')),
       section(
         'Стиль',
         presets.el,

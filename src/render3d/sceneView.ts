@@ -12,6 +12,7 @@ import { buildCityMesh, disposeGroup } from './cityMesh.ts';
 import { Nearby } from './nearby.ts';
 import { DETAIL_LAYER, detail } from './surface.ts';
 import { TrafficMesh } from './trafficMesh.ts';
+import type { CarId } from '../render/cars.ts';
 import { COLORS } from '../render/palette.ts';
 
 /** Слой с подсказками (маршрут, лучи): его видит только внешняя камера, не датчики машины. */
@@ -39,6 +40,8 @@ export class SceneView {
   private readonly chase = new THREE.PerspectiveCamera(55, 1, 0.3, VIEW_DISTANCE);
   private readonly cabin = new THREE.PerspectiveCamera(60, 1, 0.12, VIEW_DISTANCE);
   private cockpit: Cockpit | null = null;
+  private picture: HTMLCanvasElement | null = null;
+  private model: CarId;
   /** Куда повёрнута голова водителя. */
   private look = 0;
   private readonly sun = new THREE.DirectionalLight('#fff3df', 2.4);
@@ -64,7 +67,8 @@ export class SceneView {
   private height = 0;
   private width = 0;
 
-  constructor(canvas: HTMLCanvasElement, sim: Simulation, lidar: Lidar) {
+  constructor(canvas: HTMLCanvasElement, sim: Simulation, lidar: Lidar, model: CarId = 'classic') {
+    this.model = model;
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
     this.renderer.shadowMap.enabled = true;
@@ -85,7 +89,7 @@ export class SceneView {
       far: 250,
     });
 
-    this.car = new CarMesh(sim.vehicle.params);
+    this.car = new CarMesh(sim.vehicle.params, model);
     this.rig = new CameraRig(this.car.root);
     this.scene.add(this.car.root, this.traffic.root, this.sky);
 
@@ -133,8 +137,18 @@ export class SceneView {
 
   /** Ставит в салон экран с этой картинкой. */
   addScreen(picture: HTMLCanvasElement): void {
-    this.cockpit = new Cockpit(picture, this.rig.targets.rear.texture);
+    this.picture = picture;
+    this.cockpit?.dispose();
+    this.cockpit = new Cockpit(picture, this.rig.targets.rear.texture, this.model);
     this.car.body.add(this.cockpit.root);
+  }
+
+  /** Меняет машину и её салон. */
+  setCar(model: CarId): void {
+    if (model === this.model) return;
+    this.model = model;
+    this.car.show(model);
+    if (this.picture) this.addScreen(this.picture);
   }
 
   refreshScreen(): void {

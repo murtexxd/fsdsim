@@ -47,6 +47,8 @@ export class MapView {
   /** Точка города в середине карты. */
   private readonly center = { x: 0, y: 0 };
   /** Карта едет за машиной, пока её не сдвинули мышью. */
+  /** Цвет нашей машины. */
+  carColor: string = COLORS.car;
   private follows = true;
   private drag: { id: number; x: number; y: number; moved: boolean; pin: boolean } | null = null;
   /** Метка под мышью, пока её перетаскивают. */
@@ -183,7 +185,7 @@ export class MapView {
     this.drawRoute(sim, pose);
     this.drawTraffic(sim);
     if (this.showLidar) this.drawLidar(lidar, pose);
-    this.drawCar(pose, sim.vehicle.params, COLORS.car, true);
+    this.drawCar(pose, sim.vehicle.params, this.carColor, true);
     if (slot) this.drawSlot(slot);
     this.pinAt = null;
     const mark = this.draggedPin ?? pin;

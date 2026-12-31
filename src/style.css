@@ -146,6 +146,35 @@ button.quiet:hover {
   color: var(--bg);
 }
 
+.cards {
+  display: grid;
+  gap: 4px;
+}
+
+.cards button {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: auto;
+  padding: 8px 12px;
+  text-align: left;
+}
+
+.cards button[aria-pressed='true'] {
+  box-shadow: inset 0 0 0 2px var(--text);
+}
+
+.cards i {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+}
+
+.cards small {
+  display: block;
+}
+
 .row {
   display: flex;
   flex-wrap: wrap;
