@@ -4,12 +4,14 @@ import type { Pose } from '../core/vehicle.ts';
 import type { NeuralDriver, Thought } from '../neural/neuralDriver.ts';
 import type { SeenSlot } from '../neural/slotFinder.ts';
 import { SteadyPath, SteadyScene } from '../neural/steadyScene.ts';
+import { ParkingWatch } from '../parking/parkingWatch.ts';
 import { GpsView } from '../render2d/gpsView.ts';
 import { MapView } from '../render2d/mapView.ts';
 import { GroundPicture } from '../render2d/groundPicture.ts';
 import { PerceptionView, type WeaveOverlay } from '../render2d/perceptionView.ts';
 import { CARS } from '../render/cars.ts';
 import { CAMERA_IDS, type CameraId } from '../render3d/cameraRig.ts';
+import { CarPortrait } from '../render3d/carPortrait.ts';
 import { SceneView, type Rect } from '../render3d/sceneView.ts';
 import { Lidar } from '../sensors/lidar.ts';
 import { byId } from '../ui/dom.ts';
@@ -40,6 +42,8 @@ export class Stage {
   /** Спокойная картина того, что видит сеть, одна на все её экраны. */
   private readonly steady = new SteadyScene();
   private readonly ground = new GroundPicture();
+  private readonly parkingWatch = new ParkingWatch();
+  private readonly portrait: CarPortrait;
   private readonly weavePath = new SteadyPath();
   private readonly bigEyes: PerceptionView;
   private readonly miniEyes: PerceptionView;
@@ -60,10 +64,14 @@ export class Stage {
     this.dashEyes.resize(DASH, 2);
     this.scene.addScreen(dash);
 
+    this.portrait = new CarPortrait(settings.get('car'));
+    for (const v of this.eyes) v.ownCar = this.portrait;
+    settings.on(['car'], () => this.portrait.show(settings.get('car')));
     settings.bind(['car'], () => {
       const car = settings.get('car');
       this.scene.setCar(car);
-      for (const v of [this.bigMap, this.miniMap, ...this.eyes]) v.carColor = CARS[car].color;
+      for (const v of [this.bigMap, this.miniMap]) v.carColor = CARS[car].color;
+      for (const v of this.eyes) v.refresh();
     });
     settings.bind(['showLidar'], () => (this.scene.showLidar = this.bigMap.showLidar = this.miniMap.showLidar = settings.get('showLidar')));
     settings.bind(['seeGround', 'seeCars', 'seePeople', 'seeSlots', 'seeLights', 'seePath'], () => {
@@ -113,6 +121,10 @@ export class Stage {
     const view = this.settings.get('view');
     const inside = view === 'cab';
     this.lidar.scan(sim.vehicle, sim.city.grid);
+    const { parkingWatch: watch } = this;
+    const mine = sim === session.sim;
+    watch.update(sim, mine && session.driver === 'parking' ? session.parking.state : null, mine && session.driver === 'keyboard', session.paused ? 0 : dt);
+    this.scene.farewell = watch.farewell;
     this.scene.render(sim, this.lidar, pose, alpha, dt, view === '3d' || inside ? this.mainRect : null, inside, this.tiles);
     const { target, slot } = session.trip;
     if (view === '2d') this.bigMap.draw(sim, this.lidar, pose, target, slot);
@@ -122,9 +134,10 @@ export class Stage {
     const thought = eyes?.thought ?? null;
     const missing = !eyes ? 'Нейросеть сейчас не смотрит' : thought ? 'Модель обучена без зрения.\nОбучи её ещё раз' : '';
     if (!this.showsEyes) return;
+    this.steady.manoeuvre = { parking: watch.active, spot: (mine && session.parkingOverlay(pose)?.target) || null, farewell: watch.farewell?.angle ?? null };
     this.steady.update(thought, pose, sim.steps * DT - (1 - alpha) * DT, dt);
     this.ground.update(this.steady);
-    const own = sim === session.sim && thought;
+    const own = mine && thought;
     const parking = own ? session.parkingOverlay(this.steady.pose) : null;
     const weave = own ? this.steadyWeave(session, dt) : null;
     for (const v of this.eyes) v.netDrives = session.neural !== null;

@@ -1,4 +1,4 @@
-import { clamp, lerp } from '../core/math.ts';
+import { clamp, lerp, wrapAngle } from '../core/math.ts';
 import { DEFAULT_VEHICLE } from '../core/vehicle.ts';
 import type { WeaveState } from '../control/weaver.ts';
 import type { EyeCamera } from '../neural/eyeCamera.ts';
@@ -47,6 +47,31 @@ const SHADOW = Array.from({ length: 7 }, (_, i) => [0.9 - i * 0.14, 0.03 + i * 0
 type Point = [number, number];
 
 /**
+ * Где камера: метры позади, над машиной и правее неё, косинус и синус наклона. yaw: куда повёрнут взгляд, рад вправо от носа;
+ * back и side считаются вдоль него. focus: пикселей на метр в метре от камеры.
+ */
+export interface Eye {
+  back: number;
+  height: number;
+  side: number;
+  cos: number;
+  sin: number;
+  yaw: number;
+  focus: number;
+}
+
+/** Рисует нашу машину так, как её видно этой камерой. x и y: где на экране ось взгляда. */
+export interface OwnCar {
+  draw(ctx: CanvasRenderingContext2D, eye: Eye, x: number, y: number, steer: number): void;
+}
+
+/** Повёрнутая картинка дороги: сколько видно в каждую сторону, м, и точек на метр. */
+const TURNED = { reach: 56, sharp: 10 };
+let turned: HTMLCanvasElement | null = null;
+/** Полосы, по которым машина поедет задом: сколько метров за бампером и каким цветом. */
+const TRAIL = [[1, '255 92 80'], [3, '255 196 61'], [7, '72 214 130']] as const;
+
+/**
  * Экран «Глазами сети». Рисует ответ нейросети, а линии разметки уточнены по тем же кадрам камер (PaintMap): ни одно число здесь
  * не берётся из симулятора. Ответы приходят уже сглаженными, это делает SteadyScene.
  * Исключение: путь автопарковки и шашки автопилота, они рисуются поверх.
@@ -57,8 +82,6 @@ export class PerceptionView {
   private readonly ctx: CanvasRenderingContext2D;
   private readonly scene: SteadyScene;
   private readonly ground: GroundPicture;
-  /** Цвет нашей машины. */
-  carColor: string = COLORS.car;
   /** Перерисовать, даже если картина не изменилась. */
   private stale = true;
   /** Место под курсором. */
@@ -72,8 +95,9 @@ export class PerceptionView {
   private width = 0;
   private height = 0;
   private focus = 0;
-  /** Где сейчас камера: метры позади, над машиной и правее неё, косинус и синус наклона. */
-  private eye = { back: 13, height: 9, side: 0, cos: 1, sin: 0 };
+  private eye: Eye = { back: 13, height: 9, side: 0, cos: 1, sin: 0, yaw: 0, focus: 1 };
+  /** Наша машина. null: рисуем её такой же коробкой, как чужие. */
+  ownCar: OwnCar | null = null;
 
   /** onPick: щелчок по свободному месту, которое нашла сеть. */
   constructor(canvas: HTMLCanvasElement, scene: SteadyScene, ground: GroundPicture, onPick: (slot: SeenSlot, thought: Thought) => void) {
@@ -94,6 +118,11 @@ export class PerceptionView {
     canvas.addEventListener('pointerdown', (e) => {
       this.pick(e.offsetX, e.offsetY);
     });
+  }
+
+  /** Нарисовать заново в следующем кадре, даже если ничего не изменилось. */
+  refresh(): void {
+    this.stale = true;
   }
 
   setLayers(layers: EyeLayers): void {
@@ -162,24 +191,31 @@ export class PerceptionView {
     this.clear();
     if (layers.ground) this.drawGround();
     if (layers.slots) for (const s of slots) this.faded(s, () => this.drawSlot(s, s.parallel, s === this.hover ? 'hover' : 'free'));
-    if (overlay) this.drawParking(overlay);
+    const { bye, yaw } = scene.camera;
+    const { ctx } = this;
+    if (overlay) this.drawParking(overlay, 1 - bye.value);
+    else if (scene.camera.reversing) this.drawTrail(scene.steer, 1 - Math.abs(wrapAngle(yaw.value - Math.PI)) / 0.8);
     else if (weave) this.drawWeave(weave);
     else if (layers.path) this.drawPath(scene.path.visible);
+    const own = () => {
+      if (this.ownCar) this.ownCar.draw(ctx, this.eye, this.width / 2, this.height * EYE.axis, scene.steer);
+      else this.drawCar({ forward: 0, right: 0, angle: 0, length: DEFAULT_VEHICLE.length, width: DEFAULT_VEHICLE.width }, COLORS.car);
+    };
     // Дальние предметы рисуются первыми, ближние их перекрывают.
     const things = [
-      ...(layers.cars ? cars : []).map((b) => ({ at: b.forward, draw: () => this.faded(b, () => this.drawCar(b, SCREEN.car)) })),
-      ...(layers.people ? people : []).map((b) => ({ at: b.forward, draw: () => this.faded(b, () => this.drawPerson(b)) })),
-      ...(layers.lights ? lights : []).map((b) => ({ at: b.forward, draw: () => this.faded(b, () => this.drawLight(b)) })),
-      { at: 0, draw: () => this.drawCar({ forward: 0, right: 0, angle: 0, length: DEFAULT_VEHICLE.length, width: DEFAULT_VEHICLE.width }, this.carColor) },
+      ...(layers.cars ? cars : []).map((b) => ({ at: this.along(b), draw: () => this.faded(b, () => this.drawCar(b, SCREEN.car)) })),
+      ...(layers.people ? people : []).map((b) => ({ at: this.along(b), draw: () => this.faded(b, () => this.drawPerson(b)) })),
+      ...(layers.lights ? lights : []).map((b) => ({ at: this.along(b), draw: () => this.faded(b, () => this.drawLight(b)) })),
+      { at: 0, draw: own },
     ].sort((a, b) => b.at - a.at);
     for (const t of things) t.draw();
-    this.drawStatus(scene.readings);
+    if (bye.value < 0.95) this.drawStatus(scene.readings, 1 - clamp(bye.value, 0, 1));
     if (weave && !overlay) this.drawWeaveText(weave.state);
     return true;
   }
 
   /** Ставит камеру так, чтобы на экран попало ровно столько дороги, сколько просят, под нужным наклоном. */
-  private aim({ ahead, behind, tilt, side, low }: EyeCamera): void {
+  private aim({ ahead, behind, tilt, side, low, yaw }: EyeCamera): void {
     const up = Math.atan(((EYE.axis - EYE.top) * this.height) / this.focus);
     const down = Math.atan(((EYE.bottom - EYE.axis) * this.height) / this.focus);
     // Наклон от вида сзади, где дальний край у самого горизонта, до взгляда прямо вниз.
@@ -187,19 +223,27 @@ export class PerceptionView {
     const far = 1 / Math.tan(pitch - up);
     const near = 1 / Math.tan(pitch + down);
     const height = (ahead.value + behind.value) / (far - near);
-    this.eye = { back: behind.value + height * near, height, side: side.value, cos: Math.cos(pitch), sin: Math.sin(pitch) };
+    this.eye = { back: behind.value + height * near, height, side: side.value, cos: Math.cos(pitch), sin: Math.sin(pitch), yaw: yaw.value, focus: this.focus };
   }
 
-  /** Сколько метров от камеры до точки вдоль взгляда. */
-  private depth(forward: number, up = 0): number {
+  /** Сколько метров от машины до точки по земле в ту сторону, куда смотрит камера. */
+  private along({ forward, right }: { forward: number; right: number }): number {
+    const { yaw } = this.eye;
+    return forward * Math.cos(yaw) + right * Math.sin(yaw);
+  }
+
+  /** Сколько метров от камеры до точки вдоль взгляда. along: как в along(). */
+  private depth(along: number, up = 0): number {
     const { back, height, cos, sin } = this.eye;
-    return (forward + back) * cos - (up - height) * sin;
+    return (along + back) * cos - (up - height) * sin;
   }
 
-  private faded({ alpha, forward }: Track, draw: () => void): void {
+  private faded(track: Track, draw: () => void): void {
+    const at = this.along(track);
     // За камерой перспектива выворачивается.
-    if (this.depth(forward) < 3) return;
-    this.ctx.globalAlpha = alpha;
+    if (this.depth(at) < 3) return;
+    // На прощальном виде соседи не заслоняют машину.
+    this.ctx.globalAlpha = track.alpha * (at < -1 ? 1 - 0.9 * clamp(this.scene.camera.bye.value, 0, 1) : 1);
     draw();
     this.ctx.globalAlpha = 1;
   }
@@ -236,14 +280,28 @@ export class PerceptionView {
 
   /** Точка в метрах относительно машины -> пиксели экрана. */
   private project(forward: number, right: number, up = 0): Point {
+    const { yaw } = this.eye;
+    const [c, s] = [Math.cos(yaw), Math.sin(yaw)];
+    return this.place(forward * c + right * s, right * c - forward * s, up);
+  }
+
+  /** То же, но метры считаются вдоль взгляда камеры и вправо от него. */
+  private place(along: number, across: number, up = 0): Point {
     const { back, height, side, cos, sin } = this.eye;
-    const depth = Math.max(this.depth(forward, up), 0.5);
-    const rise = (forward + back) * sin + (up - height) * cos;
-    return [this.width / 2 + ((right - side) / depth) * this.focus, this.height * EYE.axis - (rise / depth) * this.focus];
+    const depth = Math.max(this.depth(along, up), 0.5);
+    const rise = (along + back) * sin + (up - height) * cos;
+    return [this.width / 2 + ((across - side) / depth) * this.focus, this.height * EYE.axis - (rise / depth) * this.focus];
   }
 
   /** Обратно: пиксель экрана -> точка на земле. */
   private unproject(x: number, y: number): Point {
+    const { yaw } = this.eye;
+    const [along, across] = this.locate(x, y);
+    const [c, s] = [Math.cos(yaw), Math.sin(yaw)];
+    return [along * c - across * s, along * s + across * c];
+  }
+
+  private locate(x: number, y: number): Point {
     const { back, height, side, cos, sin } = this.eye;
     const slope = (this.height * EYE.axis - y) / this.focus;
     const f = (height * (cos + slope * sin)) / Math.max(sin - slope * cos, 1e-3);
@@ -254,8 +312,15 @@ export class PerceptionView {
   /** Кладёт картинку сверху на землю в перспективе, тонкими полосами. Они ложатся точно в пиксели и не перекрываются, иначе края дороги идут зубчиками. */
   private drawGround(): void {
     const { far } = this.ground;
-    if (far) this.lay(far, FAR.ahead, FAR.rows * FAR.cell - FAR.ahead, FAR.side);
-    this.lay(this.ground.canvas, GROUND.ahead, GROUND.behind, GROUND.side);
+    const turn = Math.abs(this.eye.yaw);
+    // Дальняя картинка нужна, только пока смотрим вперёд.
+    if (far && turn < 0.12) {
+      this.ctx.globalAlpha = 1 - turn / 0.12;
+      this.lay(far, FAR.ahead, FAR.rows * FAR.cell - FAR.ahead, FAR.side);
+      this.ctx.globalAlpha = 1;
+    }
+    if (turn < 0.002) this.lay(this.ground.canvas, GROUND.ahead, GROUND.behind, GROUND.side);
+    else this.lay(this.turnGround(), TURNED.reach, TURNED.reach, TURNED.reach);
     // Фон картинки от многих наложений чуть темнеет. Темнее фона экрана на дороге ничего нет, поэтому выравниваем по нему.
     const { ctx } = this;
     ctx.globalCompositeOperation = 'lighten';
@@ -264,19 +329,52 @@ export class PerceptionView {
     ctx.globalCompositeOperation = 'source-over';
   }
 
+  /** Поворачивает дорогу туда, куда смотрит камера: полосами кладётся только то, что лежит поперёк взгляда. */
+  private turnGround(): HTMLCanvasElement {
+    const { reach, sharp } = TURNED;
+    const size = reach * 2 * sharp;
+    if (!turned) {
+      turned = document.createElement('canvas');
+      turned.width = turned.height = size;
+    }
+    const ctx = turned.getContext('2d')!;
+    const { yaw } = this.eye;
+    const [c, s] = [Math.cos(yaw), Math.sin(yaw)];
+    const put = (image: HTMLCanvasElement, ahead: number, behind: number, side: number) => {
+      const k = (sharp * (ahead + behind)) / image.height;
+      ctx.setTransform(k * c, -k * s, k * s, k * c, sharp * (reach - side * c - ahead * s), sharp * (reach - ahead * c + side * s));
+      ctx.drawImage(image, 0, 0);
+    };
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, size, size);
+    const { far, canvas } = this.ground;
+    if (far) put(far, FAR.ahead, FAR.rows * FAR.cell - FAR.ahead, FAR.side);
+    put(canvas, GROUND.ahead, GROUND.behind, GROUND.side);
+    // К краям дорога тает.
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    const edge = ctx.createRadialGradient(size / 2, size / 2, size * 0.36, size / 2, size / 2, size / 2);
+    edge.addColorStop(0, 'rgba(0,0,0,0)');
+    edge.addColorStop(1, '#000');
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.fillStyle = edge;
+    ctx.fillRect(0, 0, size, size);
+    ctx.globalCompositeOperation = 'source-over';
+    return turned;
+  }
+
   private lay(ground: HTMLCanvasElement, ahead: number, behind: number, side: number): void {
     const { ctx } = this;
     const metersToPixels = ground.height / (ahead + behind);
-    const top = Math.max(this.project(ahead, 0)[1], 0);
+    const top = Math.max(this.place(ahead, 0)[1], 0);
     const ratio = this.canvas.height / this.height;
     const step = Math.max(Math.round(ratio), 1) / ratio;
     for (let y = Math.floor(top / step) * step; y < this.height; y += step) {
-      const [forward] = this.unproject(0, y + step / 2);
+      const [forward] = this.locate(0, y + step / 2);
       if (forward > ahead) continue;
       if (forward < -behind) break;
       const row = clamp((ahead - forward) * metersToPixels, 0, ground.height - 1);
-      const left = this.project(forward, -side)[0];
-      const right = this.project(forward, side)[0];
+      const left = this.place(forward, -side)[0];
+      const right = this.place(forward, side)[0];
       ctx.drawImage(ground, 0, row, ground.width, 1, left, y, right - left, step);
     }
   }
@@ -314,7 +412,7 @@ export class PerceptionView {
     ctx.lineWidth = state === 'free' ? 1.5 : 2.5;
     ctx.stroke();
     const [x, y] = this.project(b.forward, b.right);
-    const size = Math.abs(this.project(b.forward - 0.6, b.right)[1] - this.project(b.forward + 0.6, b.right)[1]) * 1.3;
+    const size = (1.56 * this.focus * this.eye.sin) / Math.max(this.depth(this.along(b)), 0.5);
     if (size < 7) return;
     ctx.fillStyle = SCREEN.text;
     ctx.font = `600 ${size}px system-ui, sans-serif`;
@@ -324,9 +422,11 @@ export class PerceptionView {
   }
 
   /** Выбранное место и путь к нему, который построила автопарковка. */
-  private drawParking({ target, path, message }: ParkingOverlay): void {
+  private drawParking({ target, path, message }: ParkingOverlay, opacity: number): void {
     const { ctx } = this;
+    ctx.globalAlpha = clamp(opacity, 0, 1);
     if (target) this.drawSlot(target, target.parallel, 'chosen');
+    ctx.globalAlpha = 1;
     if (path.length > 1) {
       ctx.strokeStyle = `rgb(${SCREEN.chosen})`;
       ctx.lineWidth = 4;
@@ -345,6 +445,42 @@ export class PerceptionView {
     ctx.textAlign = 'center';
     ctx.fillText(message, this.width / 2, this.height - 24);
     ctx.textAlign = 'left';
+  }
+
+  /** Куда машина поедет задом при таком повороте руля: полосы красная, жёлтая и зелёная, как у камеры заднего вида. */
+  private drawTrail(steer: number, opacity: number): void {
+    if (opacity <= 0) return;
+    const { ctx } = this;
+    const { wheelbase, length, width } = DEFAULT_VEHICLE;
+    const bend = Math.tan(steer) / wheelbase;
+    const bumper = (length - wheelbase) / 2;
+    const step = 0.25;
+    let [forward, right, turn] = [-wheelbase / 2, 0, 0];
+    let k = 0;
+    let [left, side]: [Point[], Point[]] = [[], []];
+    ctx.globalAlpha = opacity;
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = this.width < 260 ? 2 : 3.5;
+    for (let s = 0; k < TRAIL.length; s += step) {
+      const [c, n] = [Math.cos(turn) * (width / 2), Math.sin(turn) * (width / 2)];
+      if (s >= bumper) {
+        left.push(this.project(forward + n, right - c));
+        side.push(this.project(forward - n, right + c));
+      }
+      if (s - bumper >= TRAIL[k][0]) {
+        ctx.strokeStyle = `rgb(${TRAIL[k][1]})`;
+        ctx.beginPath();
+        [...left, ...side.reverse()].forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)));
+        ctx.stroke();
+        side.reverse();
+        [left, side] = [left.slice(-1), side.slice(-1)];
+        k++;
+      }
+      forward -= Math.cos(turn) * step;
+      right -= Math.sin(turn) * step;
+      turn -= bend * step;
+    }
+    ctx.globalAlpha = 1;
   }
 
   /** Коридор шириной с машину и стрелка: по нему видно, пролезает ли она между соседями. */
@@ -394,7 +530,7 @@ export class PerceptionView {
     const [x, foot] = this.project(b.forward, b.right);
     const [, bottom] = this.project(b.forward, b.right, 2.3);
     // Сверху от светофора осталась бы одна точка, поэтому он всегда стоит к нам лицом.
-    const h = (2.2 * this.focus) / this.depth(b.forward, 3.4);
+    const h = (2.2 * this.focus) / this.depth(this.along(b), 3.4);
     const top = bottom - h;
     const w = h * 0.42;
     ctx.globalAlpha = b.alpha;
@@ -466,11 +602,11 @@ export class PerceptionView {
     this.polygon(top, shade(color, brightness));
   }
 
-  private drawPerson({ forward, right }: Blob): void {
+  private drawPerson(b: Blob): void {
     const { ctx } = this;
-    const [x, feet] = this.project(forward, right);
+    const [x, feet] = this.project(b.forward, b.right);
     // Сверху человек остался бы точкой, поэтому рисуем его чуть лежащим.
-    const size = (1.7 * Math.max(this.eye.cos, 0.95 * this.eye.sin) * this.focus) / this.depth(forward);
+    const size = (1.7 * Math.max(this.eye.cos, 0.95 * this.eye.sin) * this.focus) / this.depth(this.along(b));
     const head = feet - size;
     ctx.fillStyle = 'rgb(255 179 71 / 0.25)';
     ctx.beginPath();
@@ -483,24 +619,25 @@ export class PerceptionView {
     ctx.fill();
   }
 
-  private drawStatus({ light, targetSpeed, speed, lane, row }: Readings): void {
+  private drawStatus({ light, targetSpeed, speed, lane, row }: Readings, opacity: number): void {
     const { ctx, width } = this;
     const small = width < 260;
     const x = width - (small ? 22 : 34);
     const r = small ? 6 : 10;
     const top = small ? 14 : 24;
+    ctx.globalAlpha = opacity;
     ctx.fillStyle = '#23282d';
     ctx.beginPath();
     ctx.roundRect(x - r * 1.6, top - r * 0.4, r * 3.2, r * 8.2, r * 0.9);
     ctx.fill();
     for (let k = 0; k < 3; k++) {
       ctx.fillStyle = LIGHTS[LIGHT_NAMES[k]];
-      ctx.globalAlpha = 0.1 + 0.9 * light[k];
+      ctx.globalAlpha = opacity * (0.1 + 0.9 * light[k]);
       ctx.beginPath();
       ctx.arc(x, top + r * (1.1 + k * 2.6), r, 0, Math.PI * 2);
       ctx.fill();
     }
-    ctx.globalAlpha = 1;
+    ctx.globalAlpha = opacity;
 
     ctx.fillStyle = SCREEN.text;
     ctx.textAlign = 'right';
@@ -518,6 +655,7 @@ export class PerceptionView {
       ctx.fillText(wish, x + r * 1.6, top + r * 8.2 + 72);
     }
     ctx.textAlign = 'left';
+    ctx.globalAlpha = 1;
   }
 
   private polygon(points: Point[], fill: string | CanvasGradient): void {

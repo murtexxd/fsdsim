@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { EyeCamera, Glide, overhead, type Surroundings } from '../src/neural/eyeCamera.ts';
+import { wrapAngle } from '../src/core/math.ts';
+import { EyeCamera, Glide, NO_MANOEUVRE, overhead, type Surroundings } from '../src/neural/eyeCamera.ts';
 import { PaintMap } from '../src/neural/paintMap.ts';
 import { SENSOR_LENSES } from '../src/render3d/cameraRig.ts';
 import { VIEW } from '../src/sensors/viewGrid.ts';
 
-const CALM: Surroundings = { road: 'city', turn: 0, distance: 60, speed: 9, steer: 0, farthest: 0, rear: 0, drift: 0, limit: 120 };
+const CALM: Surroundings = { road: 'city', turn: 0, distance: 60, speed: 9, steer: 0, farthest: 0, rear: 0, drift: 0, limit: 120, manoeuvre: NO_MANOEUVRE };
 
 /** Где камера окажется, если всё долго остаётся так. */
 function settled(s: Partial<Surroundings>): EyeCamera {
@@ -19,7 +20,36 @@ test('камера: на перекрёстке и в повороте смот�
   assert.equal(overhead({ ...CALM, turn: 1, distance: 12 }), 1);
   assert.ok(overhead({ ...CALM, distance: 10 }) > 0.7);
   assert.equal(overhead({ ...CALM, steer: -0.45, speed: 4 }), 1);
-  assert.equal(overhead({ ...CALM, speed: -1.5 }), 1);
+});
+
+test('камера: задним ходом разворачивается назад, на короткой остановке ждёт, вперёд возвращается', () => {
+  const camera = settled({ speed: -2 });
+  assert.ok(Math.abs(wrapAngle(camera.yaw.value - Math.PI)) < 0.01);
+  assert.ok(camera.tilt.value < 0.2, 'видно, что сзади, а не карту');
+  for (let i = 0; i < 60; i++) camera.move({ ...CALM, speed: 0 }, 1 / 60);
+  assert.ok(camera.reversing);
+  let last = camera.yaw.value;
+  for (let i = 0; i < 400; i++) {
+    camera.move({ ...CALM, speed: 2 }, 1 / 60);
+    assert.ok(Math.abs(wrapAngle(camera.yaw.value - last)) < 0.08, 'рывок');
+    last = camera.yaw.value;
+  }
+  assert.ok(Math.abs(camera.yaw.value) < 0.01);
+});
+
+test('камера: при парковке сверху и близко, но место целиком на экране', () => {
+  const manoeuvre = { parking: true, spot: null, farewell: null };
+  const [close, far] = [settled({ speed: -1, manoeuvre }), settled({ speed: 1, manoeuvre: { ...manoeuvre, spot: { forward: 12, right: 6 } } })];
+  assert.ok(close.tilt.value > 0.99 && Math.abs(close.yaw.value) < 0.01, 'сверху и не крутится, хотя едем назад');
+  assert.ok(close.ahead.value + close.behind.value < 17);
+  assert.ok(far.ahead.value > 14 && far.side.value > 2);
+});
+
+test('камера: припаркованную машину показывает спереди сбоку и продолжает жить', () => {
+  const camera = settled({ speed: 0, manoeuvre: { parking: true, spot: null, farewell: 0.6 } });
+  const off = Math.abs(wrapAngle(camera.yaw.value - Math.PI));
+  assert.ok(off > 0.2 && off < 0.65, String(off));
+  assert.ok(camera.tilt.value < 0.01 && camera.bye.value > 0.99 && camera.moving);
 });
 
 test('камера: на шоссе и автобане перекрёстков нет, Landstraße пролетает их, не поднимаясь', () => {

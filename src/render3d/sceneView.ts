@@ -1,7 +1,9 @@
 import * as THREE from 'three';
-import { clamp, wrapAngle } from '../core/math.ts';
+import { clamp, lerp, wrapAngle } from '../core/math.ts';
 import type { Simulation } from '../core/simulation.ts';
 import type { Pose } from '../core/vehicle.ts';
+import { Glide } from '../neural/eyeCamera.ts';
+import type { Farewell } from '../parking/parkingWatch.ts';
 import type { Lidar } from '../sensors/lidar.ts';
 import type { City } from '../world/city.ts';
 import { CAMERA_IDS, CameraRig, type CameraId } from './cameraRig.ts';
@@ -24,6 +26,8 @@ const SHADOW_SIZE = 70;
 /** Обзор водителя по горизонтали: в него входят и дорога, и экран на панели. */
 const CABIN_FOV = THREE.MathUtils.degToRad(84);
 const LOOK_LIMIT = 1.3;
+/** Прощальный вид: расстояние до машины, м, время перелёта, с, и насколько камера покачивается вокруг, рад. */
+const BYE = { near: 4, far: 6.4, time: 2.6, sway: 0.17, pace: 0.3 };
 
 export interface Rect {
   x: number;
@@ -64,6 +68,11 @@ export class SceneView {
   private yaw = 0;
   private orbit = 0;
   private distance = 11;
+  /** Машина припаркована и стоит: внешняя камера облетает её и смотрит спереди сбоку. */
+  farewell: Farewell | null = null;
+  private readonly bye = new Glide(0);
+  /** Куда облетает и во сколько раз человек отодвинул камеру колесом. */
+  private flight = { turn: 0, side: 1, distance: BYE.far, clock: 0, zoom: 1, on: false };
   private height = 0;
   private width = 0;
 
@@ -175,7 +184,8 @@ export class SceneView {
   }
 
   zoomBy(factor: number): void {
-    this.distance = clamp(this.distance * factor, 5, 90);
+    if (this.farewell) this.flight.zoom = clamp(this.flight.zoom * factor, 0.6, 6);
+    else this.distance = clamp(this.distance * factor, 5, 90);
   }
 
   /** Ставит внешнюю камеру сразу за машину, без плавного доворота. */
@@ -183,6 +193,8 @@ export class SceneView {
     this.yaw = heading;
     this.orbit = 0;
     this.look = 0;
+    this.bye.to(0, 1, Infinity);
+    this.flight.on = false;
   }
 
   private setPose(pose: Pose): void {
@@ -283,11 +295,25 @@ export class SceneView {
 
   private updateChase(pose: Pose, dt: number, main: Rect): void {
     this.yaw += wrapAngle(pose.heading - this.yaw) * (1 - Math.exp(-dt * 4));
-    const a = this.yaw + this.orbit;
-    const d = this.distance;
+    const { flight, farewell } = this;
+    if (farewell && !flight.on) {
+      const { angle, clear } = farewell;
+      const turn = wrapAngle(Math.PI + angle + pose.heading - this.yaw - this.orbit);
+      this.flight = { turn, side: Math.sign(angle), distance: clamp(clear - 0.7, BYE.near, BYE.far), clock: 0, zoom: 1, on: true };
+    }
+    if (!farewell) flight.on = false;
+    this.bye.to(farewell ? 1 : 0, farewell ? BYE.time : 1.4, dt);
+    const { turn, side, distance, clock, zoom } = this.flight;
+    this.flight.clock += dt;
+    const k = this.bye.value;
+    const a = this.yaw + this.orbit + k * (turn - side * BYE.sway * (1 - Math.cos(clock * BYE.pace)));
+    const d = lerp(this.distance, distance * zoom, k);
     const z = pose.z ?? 0;
-    this.chase.position.set(pose.x - Math.cos(a) * d, z + 1.2 + d * 0.42, pose.y - Math.sin(a) * d);
-    this.chase.lookAt(pose.x + Math.cos(a) * 3, z + 1.2, pose.y + Math.sin(a) * 3);
+    // Чем теснее, тем выше камера, а в полёте она проходит над соседями.
+    const up = lerp(1.2 + this.distance * 0.42, 1.7 + (BYE.far - distance) * 0.5 + (zoom - 1) * 2, k) + 2 * Math.sin(Math.PI * clamp(k, 0, 1));
+    const ahead = lerp(3, 0, k);
+    this.chase.position.set(pose.x - Math.cos(a) * d, z + Math.max(up, 0.6), pose.y - Math.sin(a) * d);
+    this.chase.lookAt(pose.x + Math.cos(a) * ahead, z + lerp(1.2, 0.7, k), pose.y + Math.sin(a) * ahead);
     this.chase.aspect = main.width / main.height;
     this.chase.updateProjectionMatrix();
   }
@@ -301,6 +327,7 @@ export class SceneView {
       if (n < MAX_DOTS) this.dots.setMatrixAt(n++, m.makeTranslation(x, z + 0.08, y));
     });
     this.dots.count = n;
+    this.dots.visible = this.bye.value < 0.5;
     this.dots.instanceMatrix.needsUpdate = true;
 
     this.rays.visible = this.showLidar;

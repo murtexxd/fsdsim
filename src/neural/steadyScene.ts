@@ -1,7 +1,7 @@
 import { clamp, lerp, wrapAngle } from '../core/math.ts';
 import type { Pose } from '../core/vehicle.ts';
 import { FAR, VIEW } from '../sensors/viewGrid.ts';
-import { EyeCamera } from './eyeCamera.ts';
+import { EyeCamera, NO_MANOEUVRE, type Manoeuvre } from './eyeCamera.ts';
 import { MotionFilter, type Trust } from './motionFilter.ts';
 import type { Thought } from './neuralDriver.ts';
 import type { SeenObject } from './objects.ts';
@@ -100,6 +100,8 @@ export class SteadyScene {
   farGround: Float32Array | null = null;
   /** Откуда экран смотрит на дорогу. Идёт за дорогой, поворотами и тем, как далеко сеть видит машины. */
   readonly camera = new EyeCamera();
+  /** Паркуемся ли мы: по этому камера опускается ближе. */
+  manoeuvre: Manoeuvre = NO_MANOEUVRE;
   /** Растёт с каждым новым ответом. */
   answers = 0;
   /** Насколько новая дорога сменила прежнюю, от 0 до 1. */
@@ -120,7 +122,8 @@ export class SteadyScene {
   private sinceChange = 0;
   private sinceAnswer = 0;
   private gap = 0.1;
-  private steer = 0;
+  /** Угол колёс, рад, без дрожи. */
+  steer = 0;
 
   reset(): void {
     this.thought = null;
@@ -151,10 +154,12 @@ export class SteadyScene {
     if (fresh || Math.hypot(at.x - this.pose.x, at.y - this.pose.y) > 1e-4 || Math.abs(at.heading - this.pose.heading) > 1e-5) this.sinceChange = 0;
     Object.assign(this.pose, at);
     this.changed = this.sinceChange < SETTLE || this.camera.moving;
-    if (!this.changed) return;
-
     // На ускоренном времени всё должно успевать за машиной.
     const ease = soft ? Math.max(dt, passed) : Infinity;
+    if (!this.changed) {
+      this.moveCamera(thought, ease); // машина стоит, но камера может тронуться
+      return;
+    }
     this.sinceAnswer += dt;
     this.groundBlend = soft ? Math.min(this.groundBlend + dt / this.gap, 1) : 1;
     if (soft) for (const kind of Object.keys(RULES) as Kind[]) for (const t of this.things[kind]) advance(t, Math.max(passed, 0), RULES[kind].trust(0).agility);
@@ -176,7 +181,7 @@ export class SteadyScene {
     const { points } = this.path;
     const drift = (points.find((p) => p.forward > 30) ?? points.at(-1))?.right ?? 0;
     this.steer += (steer - this.steer) * toward(dt, 0.25);
-    this.camera.move({ ...guide, speed: this.readings.speed, steer: this.steer, farthest, rear, drift, limit: this.farGround ? FAR.ahead : VIEW.ahead - 6 }, dt);
+    this.camera.move({ ...guide, speed: this.readings.speed, steer: this.steer, farthest, rear, drift, limit: this.farGround ? FAR.ahead : VIEW.ahead - 6, manoeuvre: this.manoeuvre }, dt);
   }
 
   /** Новый ответ сети. */
