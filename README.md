@@ -1,217 +1,235 @@
 # Neuroracing
 
-Симулятор машины в городе с трафиком, пешеходами и светофорами. За рулём может быть человек, автопилот по правилам или нейросеть, которая видит только четыре камеры и неточный GPS.
+A car simulator set in a city with traffic, pedestrians and traffic lights. The driver can be you, a rule-based autopilot, or a neural network that sees only four cameras and an imprecise GPS.
 
-Нужны Node 22.18 или новее и [uv](https://docs.astral.sh/uv/) для обучения.
+You need Node 22.18 or newer, and [uv](https://docs.astral.sh/uv/) for training.
 
 ```bash
 npm install
-npm run dev      # приложение и обучение
-npm test         # тесты симуляции
-npm run bench    # скорость симуляции без графики
+npm run dev      # the app and training
+npm test         # simulation tests
+npm run bench    # simulation speed without graphics
 ```
 
-## Управление
+The interface is in Russian. This README gives the original label in brackets the first time it mentions a button or a window.
 
-| Клавиша | Действие |
+## Controls
+
+| Key | Action |
 | --- | --- |
-| WASD или стрелки | ехать; управление перехватывается сразу |
-| Пробел | тормоз |
-| Shift | ручник, на скорости срывает в занос |
-| G | включить или выключить Hurry |
-| T | автопилот или ручное управление |
-| N / M | нейросеть по правилам / нейросеть «как я» |
-| H | Поставить машину на шоссе |
-| B | Поставить машину на автобан |
-| L | Поставить машину на Landstraße |
-| V | 3D, из салона, 2D или «Глазами сети» |
-| R / P | сброс / пауза |
-| X | шашки |
-| 1–7 | открыть или закрыть окно, Esc закрывает верхнее |
-| Мышь | в 3D поворот и приближение; карту можно таскать, колесо меняет масштаб |
+| WASD or arrows | drive; you take over immediately |
+| Space | brake |
+| Shift | handbrake; at speed it breaks the car into a slide |
+| G | turn Hurry on or off |
+| T | autopilot or manual driving |
+| N / M | network that follows the rules / network that drives like you |
+| H | put the car on the highway |
+| B | put the car on the autobahn |
+| L | put the car on a Landstraße |
+| V | 3D, cabin, 2D or the network's view |
+| R / P | reset / pause |
+| X | weaving |
+| 1–7 | open or close a window; Esc closes the top one |
+| Mouse | rotates and zooms the 3D view; drags the map, and the wheel zooms it |
 
-Сверху то, что нужно постоянно: вид, водитель, скорость времени, пауза. Остальное в окнах, их кнопки сбоку (на узком экране внизу): «Вождение», «Трафик», «Город», «Обучение», «Зрение», «Экраны», «Клавиши». Окна таскаются за шапку. Браузер помнит настройки и места окон.
+The top bar holds what you always need: view, driver, time speed and pause. Everything else is in windows, whose buttons are on the side (at the bottom on a narrow screen): Driving («Вождение»), Traffic («Трафик»), City («Город»), Training («Обучение»), Vision («Зрение»), Screens («Экраны») and Keys («Клавиши»). Drag a window by its header. The browser remembers the settings and window positions.
 
-## Как обучить нейросеть
+## Training the network
 
-Всё в приложении, окно «Обучение». Там же видно, сколько записано, чем кончилась каждая эпоха и результаты прошлых проверок. Моделей две, они хранятся отдельно и друг другу не мешают. Записи лежат в `data/`, около 100 МБ за минуту. Записи со старых камер новая модель читать не умеет: если менял камеры, убери их в папку внутри `data/`, туда программа не заглядывает.
+Everything happens in the app, in the Training window. It also shows how much has been recorded, how each epoch ended and the results of past exams. There are two models; they are stored separately and do not affect each other. Recordings go to `data/`, about 100 MB per minute. A new model cannot read recordings made with old cameras: if you changed the cameras, move those files into a folder inside `data/`, where the program does not look.
 
-**Как я.** Учится только на файлах `human-*`.
+**Like me («Как я»).** Learns only from `human-*` files.
 
-1. Нажми «Кататься и обучить» и катайся.
-2. Нажми красную кнопку «Стоп и обучить» сверху. Когда обучение закончится, модель сама сядет за руль.
+1. Press “Drive and train” («Кататься и обучить») and drive around.
+2. Press the red “Stop and train” («Стоп и обучить») button at the top. When training finishes, the model takes the wheel by itself.
 
-Она перенимает стиль целиком: проезд на красный, встречку, превышение. Секунды перед аварией и перед наездом на человека вырезаются. Минимум 2 минуты, но хороший результат начинается с 15–20 минут, где каждая привычка показана много раз. Записи складываются. Чтобы забыть старые, удали `data/human-*`. Зрение (как выглядят дорога, машины, светофоры) берётся у модели по правилам, а решения учатся с нуля.
+It copies your whole style: running red lights, driving into oncoming traffic, speeding. The seconds before a crash and before hitting a person are cut out. The minimum is 2 minutes, but good results start at 15–20 minutes in which every habit is shown many times. Recordings add up. To make it forget the old ones, delete `data/human-*`. Its vision (what roads, cars and traffic lights look like) comes from the rules model, while its decisions are learned from scratch.
 
-**По правилам.** Учится у автопилота.
+**By the rules («По правилам»).** Learns from the autopilot.
 
-1. «Записать примеры» (хватает часа езды), затем «Обучить».
-2. «Исправить ошибки»: сеть едет сама, автопилот показывает, как было правильно, потом обучение. Повторяй, пока растёт результат проверки.
+1. “Record examples” («Записать примеры»), where an hour of driving is enough, then “Train” («Обучить»).
+2. “Fix mistakes” («Исправить ошибки»): the network drives, the autopilot shows what would have been right, and then it trains. Repeat for as long as the exam result improves.
 
-«Проверить»: 20 поездок по городам, которых не было при обучении.
+“Exam” («Проверить»): 20 trips through cities that were not used in training.
 
-Из терминала:
+From the terminal:
 
 ```bash
 uv run --project training python training/train.py --profile rules --fresh
 ```
 
-Без `--fresh` обучение продолжается с прошлых весов. Если их файла рядом нет, веса достаются из готовой `driver.onnx` (`training/restore.py`), поэтому сеть из репозитория можно доучивать сразу. На Windows с видеокартой NVIDIA всё работает на ней: `uv sync` сам ставит PyTorch с CUDA.
+Without `--fresh`, training continues from the previous weights. If that file is missing, the weights are extracted from the ready-made `driver.onnx` (`training/restore.py`), so you can keep training the network from this repository right away. On Windows with an NVIDIA graphics card everything runs on the card: `uv sync` installs PyTorch with CUDA by itself.
 
-## Что видит нейросеть
+## What the network sees
 
-- Кадры четырёх камер. Передняя стоит под крышей за лобовым стеклом, 256×112, обзор 92°. Боковые в зеркалах, 96×48, задняя 192×96, обзор 100–106°, вместе они видят всё вокруг машины. Из переднего кадра ещё берётся середина с вчетверо большей чёткостью, 256×96: на ней видно дальние машины и изгиб дороги. Это та же камера, а не пятая.
-- Навигатор (`NAV_INPUTS` в `src/sensors/navigator.ts`): скорость и курс по GPS, следующий поворот и расстояние до него.
+- Frames from four cameras. The front one sits under the roof behind the windshield, 256×112, with a 92° field of view. The side ones are in the mirrors, 96×48, and the rear one is 192×96, with fields of view of 100–106°. Together they see everything around the car. The middle of the front frame is also taken at four times the sharpness, 256×96, which shows distant cars and the bend of the road. That is the same camera, not a fifth one.
+- The navigator (`NAV_INPUTS` in `src/sensors/navigator.ts`): speed and heading from GPS, the next turn and the distance to it.
 
-GPS (`src/sensors/gps.ts`) ошибается на 2–4 метра, ошибка медленно плывёт, на малой скорости теряется курс, иногда пропадает сигнал. Навигатор знает только сетку дорог. Полосы, светофоры, машины и людей сеть находит по камерам.
+GPS (`src/sensors/gps.ts`) is off by 2–4 metres, the error drifts slowly, the heading is lost at low speed, and the signal sometimes disappears. The navigator knows only the road network. The network finds lanes, traffic lights, cars and people through the cameras.
 
-Точные координаты есть только у автопилота-учителя. В датасете они лежат в столбцах `expert` и `motion`: из них считается правильный ответ, на вход сети они не попадают.
+Only the autopilot that teaches the network has exact coordinates. In the dataset they are in the `expert` and `motion` columns: the correct answer is computed from them, and they never reach the network's input.
 
-Ещё сеть получает стиль езды (`style`: агрессивность, нарушения и номер полосы, по которой сейчас едет, считая справа).
+The network also receives a driving style (`style`: aggression, rule breaking and the number of the lane it is in, counted from the right).
 
-Выход сети: руль, желаемая скорость и куда перестроиться на шоссе и автобане (`lane`: 1 влево, 0 вправо, 0,5 остаться). Газ и тормоз из них делает `throttleFor`.
+The network outputs steering, a desired speed, and where to change lanes on the highway and autobahn (`lane`: 1 left, 0 right, 0.5 stay). `throttleFor` turns these into throttle and brake.
 
-## Глазами сети
+## Through the network's eyes
 
-Экран показывает, что сеть поняла по камерам: дорогу, разметку, машины, людей, светофоры на своих местах, свободные парковочные места, свою траекторию и желаемую скорость. Экран (`src/render2d/perceptionView.ts`) не берёт из симулятора ничего о дороге и других машинах.
+This screen («Глазами сети») shows what the network understood from the cameras: the road, markings, cars, people, traffic lights in their places, free parking spots, its own trajectory and its desired speed. The screen (`src/render2d/perceptionView.ts`) takes nothing about the road or other cars from the simulator.
 
-Всё, кроме линий разметки, это прямой ответ сети. Сама сеть отвечает клетками по полметра, а линия шириной 16 см, поэтому её разметка выходит толстой и рваной. Точное место линий находит обычный алгоритм в тех же кадрах камер (`src/neural/paintMap.ts`, отдельный поток): узкие светлые полосы ложатся на землю по известному положению камер и уточняются, пока машина едет. Рисуются они только там, где сеть видит дорогу и разметку. На вождение это не влияет. Если выключить сглаживание, видна сырая разметка сети.
+Everything except the marking lines is the network's direct answer. The network answers in half-metre cells while a line is 16 cm wide, so its own markings come out thick and ragged. An ordinary algorithm finds the exact position of the lines in the same camera frames (`src/neural/paintMap.ts`, in a separate thread): narrow bright stripes are projected onto the ground using the known camera positions and refined as the car moves. They are drawn only where the network sees road and markings. This does not affect driving. Turn smoothing off to see the network's raw markings.
 
-Переключатель «Что она видит» на этом экране показывает вход сети: кадры четырёх камер в её разрешении (передняя 256×112, её середина крупно 256×96, задняя 192×96, боковые 96×48), кадр передней камеры за 0,3 с до этого, навигатор и числа, которые она из него получает (`src/ui/netInput.ts`). Это те же самые байты, что ушли в модель. Самой карты среди входов нет, она показана для наглядности.
+The “What it sees” («Что она видит») switch on this screen shows the network's input: the frames from the four cameras at the network's own resolution (front 256×112, its enlarged middle 256×96, rear 192×96, sides 96×48), the front camera frame from 0.3 s earlier, the navigator, and the numbers it gets from the navigator (`src/ui/netInput.ts`). These are the same bytes that went into the model. The map itself is not an input; it is shown only for illustration.
 
-Камера экрана двигается сама и плавно (`src/neural/eyeCamera.ts`). На перекрёстках и в тесных поворотах она поднимается и смотрит сверху, как на карту, чтобы было видно тротуары. Задним ходом разворачивается на 180° и показывает, что сзади, с цветными полосами траектории. При парковке смотрит строго сверху и близко, а когда машина припаркована и постояла пару секунд, облетает её и показывает спереди сбоку; внешняя 3D-камера делает то же самое. Парковку замечает `src/parking/parkingWatch.ts`. Своя машина на экране это та же модель, что и в 3D (`src/render3d/carPortrait.ts`). На Landstraße держится низко сзади, а на автобане улетает подальше. На любой дороге она отодвигается, если сеть видит машину далеко впереди. Дорогу и поворот камера узнаёт у навигатора, остальное из ответов сети.
+The screen's camera moves smoothly by itself (`src/neural/eyeCamera.ts`):
 
-То, что уже проехали, экран помнит: `src/render2d/groundPicture.ts` хранит дорогу и линии, закреплённые в городе, до 50 м вокруг машины. Сама сеть этой памяти не получает.
+- At junctions and in tight turns it rises and looks down like a map, so that the kerbs are visible.
+- On a Landstraße it stays low behind the car, and on the autobahn it flies further back. On any road it pulls back if the network sees a car far ahead.
+- In reverse it turns 180° and shows what is behind the car, with coloured trajectory bands.
+- While parking it looks straight down from close up. Once the car has been parked for a couple of seconds, it flies around and shows the car from the front at an angle. The outside 3D camera does the same. `src/parking/parkingWatch.ts` detects parking.
 
-Сеть отвечает 10 раз в секунду, и ответы немного дрожат. `src/neural/steadyScene.ts` складывает их в спокойную картину: предметы и дорога закреплены на местности, между ответами едут вместе с машиной, а поправки доигрываются плавно. Короткие ошибки сети при этом не видны. Чтобы увидеть каждый ответ как есть, выключи «Сглаживать дёргания» в окне «Зрение». На езду сглаживание не влияет.
+The camera learns about the road and the next turn from the navigator, about parking from `parkingWatch.ts`, and the rest from the network's answers. Your own car on this screen is the same model as in 3D (`src/render3d/carPortrait.ts`).
 
-Кроме поездок, «Записать примеры» снимает отдельные кадры: машина ставится в случайное место под случайным углом (`src/neural/snapshots.ts`). Они учат только зрение. Без них сеть видит парковки только вдоль полосы и путается, когда машина стоит наискосок.
+The screen remembers what you have already passed: `src/render2d/groundPicture.ts` keeps the road and lines anchored to the city, up to 50 m around the car. The network itself does not get this memory.
 
-Вид сверху и сигнал светофора это отдельные выходы сети `birds_eye` и `light`. Он достаёт на 56 м вперёд, 12 м назад и по 16 м в стороны. Для скорости есть вторая, грубая карта с клетками по метру (`far_view` и `far_objects`, размеры в `FAR` из `src/sensors/viewGrid.ts`): 120 м вперёд, 50 м назад и по 32 м в стороны. По ней сеть заранее видит дуги автобана, дальние машины впереди и тех, кто догоняет сзади. Это ответы сети по тем же четырём камерам, а не её вход. Машины и людей сеть называет поштучно в выходе `objects`: где центр, куда повёрнута, с какой скоростью едет (`src/neural/objects.ts`). Машину, закрытую другой машиной или домом, от сети не требуют. На экране каждую машину ведёт фильтр Калмана (`src/neural/motionFilter.ts`): вдали он меньше верит расстоянию, поэтому машины не прыгают. Они учатся на правильных ответах из `src/sensors/birdsEye.ts` и `src/sensors/objects.ts`, которые записываются только в файлы автопилота и разбора ошибок. Руль и скорость считаются из тех же признаков камер, но не из самой картинки. Страховка (`src/neural/keepDistance.ts`) сама следит за найденными машинами и людьми (`src/neural/watch.ts`): считает их скорость по перемещению и тормозит, если пути пересекутся. Сеть считает на двух ядрах, для этого сервер отдаёт заголовки COOP и COEP (`vite.config.ts`). Модель «как я» берёт готовое зрение у модели по правилам, поэтому после обучения правил её стоит обучить ещё раз.
+The network answers 10 times a second, and the answers jitter a little. `src/neural/steadyScene.ts` combines them into a calm picture: objects and the road are anchored to the ground, move with the car between answers, and corrections are played out smoothly. This hides the network's brief mistakes. To see every answer as it is, turn off “Smooth out jitter” («Сглаживать дёргания») in the Vision window. Smoothing does not affect driving.
 
-Когда ведёт человек или автопилот, экран показывает, что видит модель по правилам. В окне «Зрение» можно спрятать лишние слои и посмотреть, что сеть думает прямо сейчас.
+Besides trips, “Record examples” also takes single shots: the car is placed at a random spot and a random angle (`src/neural/snapshots.ts`). These train only vision. Without them the network sees parking spots only along its lane and gets confused when the car stands at an angle.
 
-## Шоссе
+The top-down view and the traffic light signal are separate network outputs, `birds_eye` and `light`. The top-down view reaches 56 m ahead, 12 m behind and 16 m to each side. For speed there is a second, coarse map with one-metre cells (`far_view` and `far_objects`, with sizes in `FAR` in `src/sensors/viewGrid.ts`): 120 m ahead, 50 m behind and 32 m to each side. It lets the network see autobahn curves, distant cars ahead and cars catching up from behind in good time. These are the network's answers based on the same four cameras, not its input.
 
-Вокруг города идёт кольцевое шоссе: по две полосы в каждую сторону и отбойник посередине (`src/world/highway.ts`). Светофоров и переходов нет, въезд и съезд только направо. Кнопка в окне «Трафик» или клавиша H сразу ставит туда машину.
+The network names cars and people one by one in the `objects` output: where the centre is, which way it faces and how fast it moves (`src/neural/objects.ts`). It is not required to find a car hidden behind another car or a building. On the screen each car is tracked by a Kalman filter (`src/neural/motionFilter.ts`): it trusts the distance less when a car is far away, so cars do not jump. These outputs learn from the correct answers in `src/sensors/birdsEye.ts` and `src/sensors/objects.ts`, which are written only to the autopilot and mistake-fixing files.
 
-Автопилот едет около 90 км/ч, обгоняет по левой полосе, заранее возвращается в правую перед съездом, а при въезде ждёт просвета. Машины трафика ведут себя так же.
+Steering and speed are computed from the same camera features, but not from the top-down picture itself. A safety layer (`src/neural/keepDistance.ts`) follows the detected cars and people on its own (`src/neural/watch.ts`): it works out their speed from their movement and brakes if paths are going to cross.
 
-Примеры пишутся по очереди в городе, на шоссе, на автобане и на Landstraße, экзамен идёт в городе без шоссе. На скорости сеть подстрахована (`src/neural/keepDistance.ts`): если она сама видит машину прямо перед собой, скорость ограничивается. Настоящих положений машин страховка не получает.
+The network runs on two cores, which is why the server sends COOP and COEP headers (`vite.config.ts`). The “like me” model takes its vision from the rules model, so it is worth training again after you train the rules model.
 
-## Автобан и Landstraßen
+When a person or the autopilot is driving, the screen shows what the rules model sees. In the Vision window you can hide layers you do not need and see what the network is thinking right now.
 
-К востоку от города лежит загород (`src/world/country.ts`): кольцевой автобан 3+3 полосы с обочиной, около 10 км, больше половины по прямой, остальное затяжные дуги радиусом около 650 м, две Landstraßen и две развязки, Nord и Süd. Landstraße проходит над автобаном по мосту, съезды и въезды связывают их. Из города туда ведут две дороги, над шоссе они идут тоже по мосту. Выключается в окне «Город».
+## Highway
 
-Эти дороги не лежат на сетке улиц: каждая полоса это своя плавная линия (`src/world/line.ts`) с высотой. `RoadNetwork` отдаёт их под номерами после городских, поэтому маршруты, трафик и навигатор работают с ними как с обычными. На виде сверху машина на мосту и машина под ним стоят в одной точке, их различает высота `vehicle.z`.
+A ring highway runs around the city: two lanes in each direction with a barrier in the middle (`src/world/highway.ts`). It has no traffic lights or crossings, and you can only enter and leave it by turning right. A button in the Traffic window or the H key puts the car straight there.
 
-По автобану автопилот и сеть едут так быстро, как позволяют машина и дорога: на прямых полный газ (до 200 км/ч), перед дугами скорость сбавляется по сцеплению шин. Полосу выбирают только по тем машинам, которые видно с камер: автопилот-учитель на шоссе и автобане не учитывает закрытых и слишком далёких, иначе сеть училась бы угадывать. Перестроившись, сеть не возвращается сразу обратно. Обгоняют по всем трём полосам, после обгона возвращаются правее, а перед съездом заранее уходят в правую. Сеть обучена у автопилота и потом исправляла свои ошибки в двух кругах «сеть едет, автопилот поправляет». На автобане она держит в среднем 140–150 км/ч вместе с дугами и обгонами. На экзамене из 24 поездок по полторы минуты аварий не было. В городе она ещё иногда проезжает на красный.
+The autopilot drives at about 90 km/h, overtakes on the left, returns to the right lane well before its exit, and waits for a gap when joining. Traffic cars behave the same way.
 
-## Стиль езды
+Examples are recorded in turn in the city, on the highway, on the autobahn and on Landstraßen; the exam takes place in a city without the highway. At speed the network has a safety net (`src/neural/keepDistance.ts`): if the network itself sees a car right in front, its speed is limited. The safety net does not get the real positions of cars.
 
-Стиль и два ползунка в окне «Вождение» действуют на автопилот и на нейросеть «по правилам» (`src/control/style.ts`).
+## Autobahn and Landstraßen
 
-- **Агрессивность:** скорость, резкость, дистанция. С 0,35 водитель шашкует: едет по той полосе шоссе, которая быстрее, и обгоняет с любой стороны.
-- **Нарушения:** превышение скорости, а с 0,5 ещё и проезд на красный, если поперёк никого нет.
+East of the city lies the countryside (`src/world/country.ts`): a ring autobahn with 3+3 lanes and a hard shoulder, about 10 km long, more than half of it straight and the rest long curves with a radius of about 650 m, plus two Landstraßen and two interchanges, Nord and Süd. A Landstraße crosses the autobahn on a bridge, and ramps connect them. Two roads lead there from the city, also crossing the highway on bridges. You can turn the countryside off in the City window.
 
-Hurry это оба ползунка на максимуме. Людей пропускают при любых настройках. Встречную полосу для обгона в городе никто не занимает.
+These roads do not lie on the street grid: each lane is its own smooth line (`src/world/line.ts`) with a height. `RoadNetwork` numbers them after the city lanes, so routes, traffic and the navigator treat them like any others. Seen from above, a car on a bridge and a car under it are at the same point; their height, `vehicle.z`, tells them apart.
 
-Какая полоса лучше, решает сеть. Код только не даёт перестроиться, если сеть сама видит рядом машину, и возвращает вправо перед съездом по навигатору. Ещё он останавливает машину перед людьми и машинами, которых сеть видит на своём пути, и сбавляет скорость перед дугами по карте. Модель «Как я» стиль не слушает.
+On the autobahn the autopilot and the network drive as fast as the car and the road allow: full throttle on straights (up to 200 km/h), slowing before curves according to tyre grip. They choose a lane using only cars that the cameras can see: on the highway and autobahn the autopilot that teaches the network ignores cars that are hidden or too far away, otherwise the network would learn to guess. After a lane change the network does not go straight back. They overtake using all three lanes, move back to the right afterwards, and get into the right lane well before an exit.
 
-### Шашки автопилота
+The network learned from the autopilot and then corrected its own mistakes in two rounds of “the network drives, the autopilot corrects”. On the autobahn it averages 140–150 km/h, including curves and overtaking. In an exam of 24 trips of a minute and a half each there were no crashes. In the city it still runs a red light now and then.
 
-Переключатель в окне «Вождение» или клавиша X. Работает только у автопилота по правилам и только на шоссе, где вокруг есть машины. `src/control/weaver.ts` 10 раз в секунду заглядывает на 9 секунд вперёд и ищет сразу цепочку перестроений вместе со скоростью: где машина окажется дальше всего и при этом меньше тормозит и плавнее рулит. Поэтому к просвету он летит издалека, а не тормозит у самой машины. Каждое перестроение идёт по плавной кривой, и руль знает её изгиб заранее. Если цепочки нет, едет осторожно, как без шашек.
+## Driving style
 
-Путь виден на экране «Глазами сети»: зелёный «Ныряю», жёлтый «Готовлю нырок» (сначала обгонит соседа), красный «Занято сбоку». Он нарисован относительно потока, поэтому проходит между машинами там, где они сейчас. Машины автопилот берёт из симулятора, а не из ответа сети.
+The style and the two sliders in the Driving window affect the autopilot and the rules network (`src/control/style.ts`).
 
-Больше всего шашек с трафиком «Для шашек»: машина сразу оказывается на шоссе, а поток едет около 54 км/ч в шахматном порядке. Машины держат полосу, не въезжают и не съезжают, наша тоже остаётся на шоссе. 
+- **Aggression («Агрессивность»):** speed, sharpness and following distance. From 0.35 the driver weaves: it takes whichever highway lane is faster and overtakes on either side.
+- **Rule breaking («Нарушения»):** speeding, and from 0.5 also running red lights if nobody is crossing.
 
-С включёнными шашками в окне появляются настройки: до какой скорости разгоняться, какой запас оставлять до машин и как резко перестраиваться, а в окне «Трафик» расстояние между машинами и скорость потока. Всё меняется на ходу. Значения по умолчанию: `WEAVE_DEFAULTS` в `src/control/weaver.ts` и `SLALOM` в `src/traffic/types.ts`. Для обучения сети такой трафик не используется.
+Hurry is both sliders at maximum. Drivers give way to people at any setting. In the city nobody uses the oncoming lane to overtake.
 
-## Физика
+The network decides which lane is better. The code only blocks a lane change if the network itself sees a car alongside, and moves the car right before an exit according to the navigator. It also stops the car for people and cars that the network sees in its path, and slows down before curves using the map. The “like me” model ignores the style.
 
-`src/core/vehicle.ts`: машина 1350 кг с передним приводом, мотором и шестью передачами.
+### Autopilot weaving
 
-- Боковая сила каждой оси считается по формуле Пацейки и ограничена сцеплением, общим для поворота, газа и тормоза.
-- При торможении вес уходит вперёд, при разгоне назад. Перегруженная шина держит хуже. На траве сцепление вдвое меньше.
-- Мотор и тормоза отвечают не мгновенно, а шина набирает боковую силу, прокатившись около 35 см.
-- В гору машина теряет скорость, с горы набирает.
-- Есть антиблокировка, контроль тяги и стабилизация. Ручник стабилизацию отключает.
-- Удар не по центру закручивает машину (`src/core/collision.ts`).
-- Медленнее 3 м/с колёса катятся без скольжения: этого требует точная парковка.
+A switch in the Driving window or the X key turns weaving («Шашки») on. It works only with the rule-based autopilot, and only on the highway with cars around. Ten times a second `src/control/weaver.ts` looks 9 seconds ahead and searches for a whole chain of lane changes together with the speed: the one that takes the car furthest with the least braking and the smoothest steering. That is why it aims for a gap from far away instead of braking right behind a car. Each lane change follows a smooth curve, and the steering knows its bend in advance. If there is no such chain, it drives carefully, as it would without weaving.
 
-Машины трафика едут по той же физике.
+The path is visible on the network's screen: green for “Diving in” («Ныряю»), yellow for “Preparing to dive” («Готовлю нырок»; it will pass its neighbour first), red for “Blocked at the side” («Занято сбоку»). It is drawn relative to the traffic flow, so it passes between the cars where they are now. The autopilot takes the cars from the simulator, not from the network's answer.
 
-## Форма улиц
+You get the most weaving with the “For weaving” («Для шашек») traffic: the car starts on the highway, and the flow moves at about 54 km/h in a staggered pattern. The cars keep their lanes and do not join or leave, and your car stays on the highway too.
 
-Выбор «Разные / Ровная сетка» в окне «Город». С разными улицами часть дорог изгибается дугой или змейкой, а часть углов заменена большими дугами и диагоналями через квартал (`src/world/curves.ts`). Перекрёстки, светофоры и переходы остаются на местах сетки, поэтому правила движения те же.
+With weaving on, the window shows its settings: how fast to go, how much room to leave around cars and how sharply to change lanes. The Traffic window shows the distance between cars and the speed of the flow. Everything can be changed while driving. The defaults are `WEAVE_DEFAULTS` in `src/control/weaver.ts` and `SLALOM` in `src/traffic/types.ts`. This traffic is not used to train the network.
 
-По умолчанию `generateCity` строит ровную сетку, и экзамен проходит на ней. Для примеров половина городов строится с изогнутыми улицами. Перед изгибами навигатор ограничивает сети скорость (`bendSpeed`).
+## Physics
 
-## Детали мира
+`src/core/vehicle.ts`: a 1350 kg front-wheel-drive car with an engine and six gears.
 
-Фонари, балконы, кусты, знаки, небо, рисунок на асфальте, колеи от шин, гравий на обочине и профиль ограждений (`src/render3d/roadDetails.ts`) видит только человек: они лежат на отдельном слое (`src/render3d/surface.ts`), а у камер машины рисунок поверхностей выключен. Сеть видит тот же простой мир, на котором училась. Машины, люди и деревья есть в двух видах: подробные для человека (`carShape.ts`, `trafficMesh.ts`, `cityDetails.ts`, слой `DETAIL_LAYER`) и простые для камер (слой `SENSOR_LAYER`), поэтому детали можно добавлять без переучивания. Физика и лидар этих мелочей тоже не замечают, поэтому сквозь фонарь на тротуаре можно проехать.
+- The lateral force of each axle follows the Pacejka formula and is limited by grip, which cornering, throttle and braking share.
+- Weight shifts forward under braking and backward under acceleration. An overloaded tyre grips worse. Grip on grass is half as much.
+- The engine and brakes do not respond instantly, and a tyre builds up lateral force after rolling about 35 cm.
+- The car loses speed uphill and gains it downhill.
+- There is anti-lock braking, traction control and stability control. The handbrake turns stability control off.
+- An off-centre hit spins the car (`src/core/collision.ts`).
+- Below 3 m/s the wheels roll without slipping, because precise parking needs that.
 
-## Выбор машины
+Traffic cars use the same physics.
 
-В окне «Вождение» можно выбрать, на чём ехать: обычная машина, Tesla Model 3 Performance или BMW M4 Competition. У каждой свой кузов (`src/render3d/sportShape.ts`, плавная оболочка из `skin.ts`) и свой салон: у Tesla нет приборов, скорость показана на большом экране, у BMW изогнутый дисплей и руль M. Меняется только то, что видит человек. Размеры для столкновений, физика и кадры камер сети у всех машин одни, иначе её пришлось бы переучивать.
+## Street shapes
 
-## Парковка
+Choose “Varied” («Разные») or “Regular grid” («Ровная сетка») in the City window. With varied streets, some roads bend in an arc or an S-curve, and some corners are replaced with large arcs and diagonals across the block (`src/world/curves.ts`). Junctions, traffic lights and crossings stay at their grid positions, so the traffic rules are the same.
 
-У дорог есть карманы двух видов: вдоль дороги и поперёк (`src/world/parking.ts`). Часть мест занята.
+By default `generateCity` builds a regular grid, and the exam uses it. For recorded examples, half of the cities are built with curved streets. Before bends the navigator limits the network's speed (`bendSpeed`).
 
-Открой «Глазами сети» или вид «Из салона», где тот же экран стоит на приборной панели, и щёлкни по месту «P». Поперечное место можно занять задом или передом. «Выехать» возвращает машину на полосу, дальше едет автопилот. Любая клавиша управления отменяет парковку.
+## World details
 
-Место находит нейросеть (слой `slot`), и пока машина подъезжает, оно уточняется. `src/neural/slotFinder.ts` ищет на этом слое прямоугольники размером с место: соседние места в ответе сети слипаются, и простой поиск пятен их терял. Остальное делает жёсткий алгоритм в `src/parking`:
+Only people see the street lamps, balconies, bushes, signs, sky, asphalt texture, tyre tracks, roadside gravel and barrier profiles (`src/render3d/roadDetails.ts`): they are on a separate layer (`src/render3d/surface.ts`), and surface textures are turned off for the car's cameras. The network sees the same simple world it was trained on. Cars, people and trees come in two versions: detailed for people (`carShape.ts`, `trafficMesh.ts`, `cityDetails.ts`, the `DETAIL_LAYER` layer) and simple for the cameras (the `SENSOR_LAYER` layer), so details can be added without retraining. Physics and lidar ignore these small things too, so you can drive through a lamp post on the pavement.
 
-- `planner.ts` ищет путь с задним ходом (Hybrid A* и кривые Ридса–Шеппа);
-- `parkingAssist.ts` ведёт машину по пути, ждёт людей и машины, останавливается у цели;
-- `space.ts` проверяет, помещается ли машина. Препятствия он знает точно, как парктроники: это единственное, что берётся не из ответа сети.
+## Choosing a car
 
-Другие машины ждут в стороне, пока идёт манёвр.
+In the Driving window you can choose what to drive: the standard car, a Tesla Model 3 Performance or a BMW M4 Competition. Each has its own body (`src/render3d/sportShape.ts`, a smooth shell built with `skin.ts`) and its own cabin: the Tesla has no instrument cluster and shows the speed on its large screen, and the BMW has a curved display and an M steering wheel. Only what people see changes. Collision size, physics and the network's camera frames are the same for every car, otherwise the network would have to be retrained.
 
-### Поездка к метке
+## Parking
 
-На карте, большой или маленькой, щёлкни по любой точке: там появится синяя метка, и выбранный водитель, автопилот или нейросеть, поедет туда. Карту можно таскать мышью, метку тоже; прицел справа возвращает к машине. Свободное место машина выбирает сразу, в радиусе 140 м (ближе к метке, но без лишнего круга), а если там пусто, то дальше. Маршрут с самого начала ведёт к этому месту. Если стоит на парковке, сначала выезжает. Свободные места `src/parking/trip.ts` берёт из карты города, а не с камер. Любая клавиша управления отменяет поездку.
+Roads have two kinds of parking bays, parallel and perpendicular (`src/world/parking.ts`). Some of the spots are taken.
 
-## Трафик
+Open the network's view, or the cabin view, where the same screen is on the dashboard, and click a “P” spot. You can enter a perpendicular spot in reverse or nose first. “Leave” («Выехать») returns the car to its lane, and the autopilot drives on. Any driving key cancels parking.
 
-Машины едут на том же автопилоте по правилам. Изредка кто-то выезжает на встречку, проезжает на красный, переходит на красный или посреди квартала. Частоты: `VIOLATION` в `src/traffic/types.ts`. Трафик живёт только вокруг нашей машины, поэтому его цена не зависит от размера города.
+The network finds the spot (the `slot` layer), and its position is refined as the car approaches. `src/neural/slotFinder.ts` looks for spot-sized rectangles on this layer: neighbouring spots merge in the network's answer, and a simple blob search missed them. A fixed algorithm in `src/parking` does the rest:
 
-## Устройство
+- `planner.ts` finds a path that includes reversing (Hybrid A* and Reeds–Shepp curves);
+- `parkingAssist.ts` drives the car along the path, waits for people and cars, and stops at the target;
+- `space.ts` checks whether the car fits. It knows the obstacles exactly, like parking sensors: this is the only thing that does not come from the network's answer.
 
-`core`, `world`, `parking`, `traffic`, `sensors`, `control` (кроме `keyboard.ts`) и `env` не зависят от браузера и работают в Node.
+Other cars wait to one side during the manoeuvre.
 
-| Папка | Что внутри |
+### Driving to a marker
+
+Click any point on the large or small map: a blue marker appears there, and the selected driver, autopilot or network, drives to it. You can drag the map and the marker with the mouse; the crosshair on the right goes back to the car. The car picks a free spot straight away, within 140 m (close to the marker, but without an unnecessary loop), or further away if there are none. From the start the route leads to that spot. If the car is parked, it pulls out first. `src/parking/trip.ts` takes the free spots from the city map, not from the cameras. Any driving key cancels the trip.
+
+## Traffic
+
+Cars use the same rule-based autopilot. Occasionally someone drives into the oncoming lane, runs a red light, or crosses on red or in the middle of a block. The rates are in `VIOLATION` in `src/traffic/types.ts`. Traffic exists only around your car, so its cost does not depend on the size of the city.
+
+## Project structure
+
+`core`, `world`, `parking`, `traffic`, `sensors`, `control` (except `keyboard.ts`) and `env` do not depend on the browser and run in Node.
+
+| Folder | Contents |
 | --- | --- |
-| `src/core` | физика, столкновения, шаг симуляции (60 Гц) |
-| `src/world` | город, дороги, маршруты, светофоры, разметка, парковки |
-| `src/parking` | автопарковка: поиск пути и ведение машины |
-| `src/traffic` | машины, пешеходы, нарушения |
-| `src/sensors` | GPS, навигатор, правильный вид сверху для обучения, лучи для отладки |
-| `src/control` | клавиатура и автопилот по правилам |
-| `src/neural` | нейроводитель, сбор данных, экзамен |
-| `src/env` | среда `reset/step`, награда, формат датасета |
-| `src/render3d`, `src/render2d` | картинка, камеры, карта, экраны GPS и «Глазами сети» |
-| `src/app` | настройки, поездка (`session.ts`), картинка (`stage.ts`) и их сборка (`app.ts`) |
-| `src/ui` | окна, кнопки, приборы; каждое окно в своём файле в `src/ui/panels` |
-| `server` | плагин Vite: сохраняет записи, запускает обучение |
-| `training` | Python: модель, обучение, чтение датасетов |
+| `src/core` | physics, collisions, the simulation step (60 Hz) |
+| `src/world` | city, roads, routes, traffic lights, markings, parking bays |
+| `src/parking` | automatic parking: path planning and driving the car |
+| `src/traffic` | cars, pedestrians, violations |
+| `src/sensors` | GPS, navigator, the correct top-down view for training, rays for debugging |
+| `src/control` | keyboard and the rule-based autopilot |
+| `src/neural` | neural driver, data collection, exam |
+| `src/env` | `reset/step` environment, reward, dataset format |
+| `src/render` | colours and the list of cars |
+| `src/render3d`, `src/render2d` | graphics, cameras, map, GPS screen and the network's view |
+| `src/app` | settings, the trip (`session.ts`), the picture (`stage.ts`) and what ties them together (`app.ts`) |
+| `src/ui` | windows, buttons, gauges; each window has its own file in `src/ui/panels` |
+| `server` | Vite plugin: saves recordings, starts training |
+| `training` | Python: model, training, dataset reading |
 
-Координаты: x вправо, y вниз по карте, курс растёт по часовой стрелке. Метры, секунды, радианы.
+Coordinates: x points right and y points down on the map, and the heading grows clockwise. Metres, seconds, radians.
 
-## Как расширять
+## Extending it
 
-- **Новая настройка:** строка в `Values` и `DEFAULTS` в `src/app/settings.ts` (для списка ещё `CHOICES`, для ползунка `RANGES`), затем одна строка `slider`, `choice` или `toggle` в нужном окне. Сохранение и проверка уже работают. Реагировать на неё: `settings.on([...], ...)`.
-- **Новое окно:** файл в `src/ui/panels` и строка в `src/ui/panels/index.ts`. Кнопка, клавиша и перетаскивание появятся сами.
-- **Новый шаг обучения или модель:** `TRAINING` в `src/neural/trainer.ts`. Для новой модели ещё `Profile` в `api.ts`, файл в `neuralDriver.ts` и профиль в `training/train.py` и `server/trainingServer.ts`.
-- **Ещё одно число из ответа сети:** `READINGS` в `src/ui/panels/vision.ts`.
-- **Новая клавиша:** `hotkeys` в `src/app/app.ts`, в окне «Клавиши» она появится сама.
-- **Архитектура сети:** `training/model.py`. Имена входов и выходов должны остаться. Сетка вида сверху задана и там, и в `src/sensors/viewGrid.ts`.
-- **Новый числовой вход:** `NAV_INPUTS` и `inputs` в `src/sensors/navigator.ts`. Старые записи после этого не подойдут.
-- **Новый кузов чужой машины:** силуэт в `SHAPES` в `src/render3d/carShape.ts`.
-- **Новая машина для себя:** строка в `CARS` в `src/render/cars.ts`, кузов в `src/render3d/sportShape.ts` и отделка салона в `TRIMS` в `src/render3d/cockpit.ts`.
-- **Новая деталь города:** `put(...)` в `src/render3d/cityDetails.ts`, она сразу попадёт в слой, которого камеры сети не видят.
-- **Размер кадров и камеры:** `SENSOR_FRAMES` и `MOUNTS` в `src/render3d/cameraRig.ts`. После этого нужны новые записи и обучение с нуля.
-- **Награда для обучения с подкреплением:** `src/env/reward.ts`. Наезд на человека штрафуется сильнее всего.
-- **Город:** `src/world/city.ts`.
+- **New setting:** a line in `Values` and `DEFAULTS` in `src/app/settings.ts` (plus `CHOICES` for a list or `RANGES` for a slider), then one `slider`, `choice` or `toggle` line in the right window. Saving and validation already work. To react to it, use `settings.on([...], ...)`.
+- **New window:** a file in `src/ui/panels` and a line in `src/ui/panels/index.ts`. The button, key and dragging come automatically.
+- **New training step or model:** `TRAINING` in `src/neural/trainer.ts`. A new model also needs `Profile` in `api.ts`, a file in `neuralDriver.ts`, and a profile in `training/train.py` and `server/trainingServer.ts`.
+- **Another number from the network's answer:** `READINGS` in `src/ui/panels/vision.ts`.
+- **New key:** `hotkeys` in `src/app/app.ts`; it appears in the Keys window automatically.
+- **Network architecture:** `training/model.py`. The input and output names must stay the same. The top-down grid is defined both there and in `src/sensors/viewGrid.ts`.
+- **New numeric input:** `NAV_INPUTS` and `inputs` in `src/sensors/navigator.ts`. Old recordings will no longer work after that.
+- **New body for traffic cars:** an outline in `SHAPES` in `src/render3d/carShape.ts`.
+- **New car to drive:** a line in `CARS` in `src/render/cars.ts`, a body in `src/render3d/sportShape.ts` and a cabin trim in `TRIMS` in `src/render3d/cockpit.ts`.
+- **New city detail:** `put(...)` in `src/render3d/cityDetails.ts`; it goes straight to the layer that the network's cameras do not see.
+- **Frame size and cameras:** `SENSOR_FRAMES` and `MOUNTS` in `src/render3d/cameraRig.ts`. This requires new recordings and training from scratch.
+- **Reward for reinforcement learning:** `src/env/reward.ts`. Hitting a person is penalised the most.
+- **City:** `src/world/city.ts`.
